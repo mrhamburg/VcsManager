@@ -5,7 +5,7 @@ test, and submit changes.
 
 ## Requirements
 
-- .NET 10 SDK
+- .NET 11 SDK
 - Linux, macOS, or Windows
 - Git
 

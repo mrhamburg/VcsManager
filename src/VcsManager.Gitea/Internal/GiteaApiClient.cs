@@ -152,8 +152,8 @@ internal sealed class GiteaApiClient : IGiteaApiClient
 
         if (!string.IsNullOrWhiteSpace(owner))
         {
-            var ownerInfo = await ResolveOwnerAsync(owner.Trim(), cancellationToken).ConfigureAwait(false);
-            parameters["uid"] = ownerInfo.Id.ToString(CultureInfo.InvariantCulture);
+            var ownerId = await ResolveOwnerIdAsync(owner.Trim(), cancellationToken).ConfigureAwait(false);
+            parameters["uid"] = ownerId.ToString(CultureInfo.InvariantCulture);
             parameters["exclusive"] = "true";
         }
 
@@ -317,7 +317,7 @@ internal sealed class GiteaApiClient : IGiteaApiClient
         client.DefaultRequestHeaders.UserAgent.ParseAdd(ProductName);
     }
 
-    private async Task<GiteaOwner> ResolveOwnerAsync(
+    private async Task<long> ResolveOwnerIdAsync(
         string owner,
         CancellationToken cancellationToken)
     {
@@ -328,7 +328,7 @@ internal sealed class GiteaApiClient : IGiteaApiClient
                 $"orgs/{Encode(owner)}",
                 cancellationToken).ConfigureAwait(false);
 
-            return new GiteaOwner(organization.Id, IsOrganization: true);
+            return organization.Id;
         }
         catch (GiteaApiException exception) when (exception.StatusCode == HttpStatusCode.NotFound)
         {
@@ -339,7 +339,7 @@ internal sealed class GiteaApiClient : IGiteaApiClient
             $"users/{Encode(owner)}",
             cancellationToken).ConfigureAwait(false);
 
-        return new GiteaOwner(user.Id, IsOrganization: false);
+        return user.Id;
     }
 
     private async Task<T> SendAsync<T>(

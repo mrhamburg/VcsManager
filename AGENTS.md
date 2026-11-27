@@ -55,7 +55,7 @@ One test project exists per package. Integration tests live in
 
 ## Build and verification
 
-Requirements: .NET 10 SDK on Linux, macOS, or Windows.
+Requirements: .NET 11 SDK on Linux, macOS, or Windows.
 
 ```bash
 dotnet restore
