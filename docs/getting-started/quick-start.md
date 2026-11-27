@@ -13,7 +13,7 @@ call and the credentials.
 
 ## Prerequisites
 
-- .NET 10 SDK.
+- .NET 11 SDK.
 - A GitHub repository you can write to.
 - A personal access token with repository and pull request permissions.
 - Two branches that already exist in the repository, for example

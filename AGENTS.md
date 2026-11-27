@@ -99,7 +99,7 @@ rewritten.
 
 ## Code conventions
 
-- Target `net10.0` with nullable reference types, implicit usings, and the
+- Target `net11.0` with nullable reference types, implicit usings, and the
   latest C# language version, as set in `Directory.Build.props`.
 - Keep the core project free of provider-specific dependencies. Do not add a
   provider SDK, Octokit, or Azure DevOps package to `VcsManager`.

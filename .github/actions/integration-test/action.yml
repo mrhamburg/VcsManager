@@ -5,7 +5,7 @@ inputs:
   dotnet-version:
     description: .NET SDK version to use
     required: false
-    default: '10.0.x'
+    default: '11.0.x'
   config:
     description: YAML config content for the provider
     required: true

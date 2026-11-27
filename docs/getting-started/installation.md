@@ -12,7 +12,7 @@ packages your application needs.
 
 ## Requirements
 
-- .NET 10 SDK or later.
+- .NET 11 SDK or later.
 - A GitHub, GitLab, Azure DevOps, or Gitea account for real provider calls.
 - A personal access token (PAT) with the permissions listed on the provider
   page.

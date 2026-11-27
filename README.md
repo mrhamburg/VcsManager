@@ -47,7 +47,7 @@ docs/                      Docusaurus documentation site
 
 ## Requirements
 
-- .NET 10 SDK or later
+- .NET 11 SDK or later
 - Linux, macOS, or Windows
 - Node.js 20 or later for the documentation site
 

@@ -55,6 +55,8 @@ const sidebars: SidebarsConfig = {
         'adr/0010-exception-contract',
         'adr/0011-gitea-client',
         'adr/0012-provider-listing-and-merge-scope',
+        'adr/0013-repository-seeding',
+        'adr/0014-target-dotnet-11',
       ],
     },
     'api-reference',

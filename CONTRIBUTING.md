@@ -32,7 +32,7 @@ Run restore, build, test, and format before you open a pull request.
 
 ## Code conventions
 
-- Target `net10.0` with nullable reference types, implicit usings, and the
+- Target `net11.0` with nullable reference types, implicit usings, and the
   latest C# language version.
 - Keep the core project free of provider-specific dependencies.
 - Keep provider-native types and clients internal.
