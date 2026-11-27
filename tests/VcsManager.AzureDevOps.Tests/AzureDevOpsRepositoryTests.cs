@@ -129,6 +129,81 @@ public sealed class AzureDevOpsRepositoryTests
             }));
     }
 
+    [Theory]
+    [InlineData(VcsVisibility.Public)]
+    [InlineData(VcsVisibility.Internal)]
+    public async Task CreateRepository_WithNonPrivateVisibility_ThrowsUnsupportedOperation(
+        VcsVisibility visibility)
+    {
+        var (provider, client) = CreateProvider();
+
+        var exception = await Assert.ThrowsAsync<VcsUnsupportedOperationException>(
+            () => provider.CreateRepositoryAsync(new CreateRepositoryRequest
+            {
+                Name = "test-repository",
+                Visibility = visibility,
+            }));
+
+        Assert.Contains(visibility.ToString(), exception.Operation, StringComparison.Ordinal);
+        await client.DidNotReceiveWithAnyArgs().CreateRepositoryAsync(default!, default!, default);
+    }
+
+    [Theory]
+    [InlineData("..", "test-repository")]
+    [InlineData("test-project", ".")]
+    public async Task GetRepository_WithDotSegment_ThrowsArgumentExceptionBeforeCallingClient(
+        string project,
+        string name)
+    {
+        var (provider, client) = CreateProvider();
+
+        await Assert.ThrowsAsync<ArgumentException>(
+            () => provider.GetRepositoryAsync(
+                new RepositoryRef { Project = project, Name = name }));
+
+        await client.DidNotReceiveWithAnyArgs().GetRepositoryAsync(default!, default!, default);
+    }
+
+    [Fact]
+    public async Task RepositoryOperation_WhenCallerCancels_PassesCancellationThroughUnmapped()
+    {
+        var (provider, client) = CreateProvider();
+        using var cancellation = new CancellationTokenSource();
+        await cancellation.CancelAsync();
+
+        client.GetRepositoryAsync(
+                Arg.Any<string>(),
+                Arg.Any<string>(),
+                Arg.Any<CancellationToken>())
+            .Returns<Task<AzureDevOpsRepository>>(_ => throw new OperationCanceledException(cancellation.Token));
+
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(
+            () => provider.GetRepositoryAsync(
+                new RepositoryRef { Name = "test-repository" },
+                cancellation.Token));
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(
+            () => provider.RepositoryExistsAsync(
+                new RepositoryRef { Name = "test-repository" },
+                cancellation.Token));
+    }
+
+    [Fact]
+    public async Task RepositoryOperation_WhenRequestTimesOut_ThrowsTransientProviderException()
+    {
+        var (provider, client) = CreateProvider();
+
+        client.GetRepositoryAsync(
+                Arg.Any<string>(),
+                Arg.Any<string>(),
+                Arg.Any<CancellationToken>())
+            .Returns<Task<AzureDevOpsRepository>>(_ => throw new TaskCanceledException("timeout"));
+
+        var exception = await Assert.ThrowsAsync<VcsProviderException>(
+            () => provider.GetRepositoryAsync(new RepositoryRef { Name = "test-repository" }));
+
+        Assert.True(exception.IsTransient);
+    }
+
     [Fact]
     public async Task CreateRepository_WithMismatchedOwner_ThrowsArgumentException()
     {

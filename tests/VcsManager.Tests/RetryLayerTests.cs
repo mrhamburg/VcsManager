@@ -342,6 +342,51 @@ public class RetryLayerTests
         Assert.Equal(2, calls);
     }
 
+    [Fact]
+    public async Task HugeRetryAfter_RethrowsRateLimitExceptionWithoutWaiting()
+    {
+        var calls = 0;
+        var exception = new VcsRateLimitException("rate limit", TimeSpan.MaxValue);
+        var inner = Substitute.For<IVcsProvider>();
+        inner.RepositoryExistsAsync(Arg.Any<RepositoryRef>(), Arg.Any<CancellationToken>())
+            .Returns(_ =>
+            {
+                calls++;
+                return Task.FromException<bool>(exception);
+            });
+
+        var provider = new RetryLayer(FastOptions(maxAttempts: 3)).Wrap(inner);
+
+        var thrown = await Assert.ThrowsAsync<VcsRateLimitException>(
+                () => provider.RepositoryExistsAsync(new RepositoryRef { Name = "core" }))
+            .WaitAsync(TimeSpan.FromSeconds(5));
+
+        Assert.Same(exception, thrown);
+        Assert.Equal(1, calls);
+    }
+
+    [Fact]
+    public async Task CancellationDuringBackoff_SurfacesOperationCanceledException()
+    {
+        using var cancellation = new CancellationTokenSource();
+        var inner = Substitute.For<IVcsProvider>();
+        inner.RepositoryExistsAsync(Arg.Any<RepositoryRef>(), Arg.Any<CancellationToken>())
+            .Returns(_ =>
+            {
+                cancellation.CancelAfter(TimeSpan.FromMilliseconds(50));
+                return Task.FromException<bool>(Transient(HttpStatusCode.ServiceUnavailable));
+            });
+
+        var options = FastOptions(maxAttempts: 2);
+        options.BaseDelay = TimeSpan.FromMinutes(1);
+        options.MaxDelay = TimeSpan.FromMinutes(1);
+        var provider = new RetryLayer(options).Wrap(inner);
+
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(
+                () => provider.RepositoryExistsAsync(new RepositoryRef { Name = "core" }, cancellation.Token))
+            .WaitAsync(TimeSpan.FromSeconds(5));
+    }
+
     private static RetryLayerOptions FastOptions(int maxAttempts)
     {
         return new RetryLayerOptions

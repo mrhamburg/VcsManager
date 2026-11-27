@@ -93,7 +93,10 @@ internal sealed class GitLabProjectResponse
 
     public bool EmptyRepo { get; set; }
 
+    // GitLab deprecated marked_for_deletion_at in favor of marked_for_deletion_on.
     public string? MarkedForDeletionAt { get; set; }
+
+    public string? MarkedForDeletionOn { get; set; }
 
     public DateTimeOffset? CreatedAt { get; set; }
 

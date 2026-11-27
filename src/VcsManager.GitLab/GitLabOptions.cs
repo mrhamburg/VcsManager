@@ -18,7 +18,10 @@ public sealed class GitLabOptions
     /// <summary>
     /// Gets or sets the GitLab base URL. Defaults to
     /// <see cref="DefaultBaseUrl"/>. For self-hosted GitLab use the server
-    /// URL, for example <c>https://gitlab.example.com</c>.
+    /// URL, for example <c>https://gitlab.example.com</c>. The URL must not
+    /// contain user information, a query string, or a fragment. HTTP is allowed
+    /// for self-hosted instances, but it sends the personal access token in
+    /// cleartext; use HTTPS.
     /// </summary>
     public string BaseUrl { get; set; } = DefaultBaseUrl;
 
@@ -27,6 +30,11 @@ public sealed class GitLabOptions
     /// an owner.
     /// </summary>
     public string? DefaultNamespace { get; set; }
+
+    /// <summary>
+    /// Gets or sets the timeout for one GitLab HTTP request. Defaults to 100 seconds.
+    /// </summary>
+    public TimeSpan RequestTimeout { get; set; } = TimeSpan.FromSeconds(100);
 
     internal void Validate()
     {
@@ -50,6 +58,23 @@ public sealed class GitLabOptions
             throw new ArgumentException(
                 "The GitLab base URL must be an absolute HTTP or HTTPS URL.",
                 nameof(BaseUrl));
+        }
+
+        if (uri.UserInfo.Length > 0 ||
+            uri.Query.Length > 0 ||
+            uri.Fragment.Length > 0 ||
+            BaseUrl.AsSpan().IndexOfAny('?', '#') >= 0)
+        {
+            throw new ArgumentException(
+                "The GitLab base URL must not contain user information, a query string, or a fragment.",
+                nameof(BaseUrl));
+        }
+
+        if (RequestTimeout <= TimeSpan.Zero)
+        {
+            throw new ArgumentException(
+                "The GitLab request timeout must be positive.",
+                nameof(RequestTimeout));
         }
     }
 

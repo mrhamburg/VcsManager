@@ -30,6 +30,53 @@ public class TimeoutLayerTests
 
 
     [Fact]
+    public async Task CancelsInnerToken_WhenOperationTimesOut()
+    {
+        var innerToken = CancellationToken.None;
+        var inner = Substitute.For<IVcsProvider>();
+        inner.RepositoryExistsAsync(Arg.Any<RepositoryRef>(), Arg.Any<CancellationToken>())
+            .Returns(async callInfo =>
+            {
+                innerToken = callInfo.Arg<CancellationToken>();
+                await Task.Delay(TimeSpan.FromSeconds(5), innerToken);
+                return true;
+            });
+
+        var provider = new TimeoutLayer(new TimeoutLayerOptions
+        {
+            Timeout = TimeSpan.FromMilliseconds(50),
+        }).Wrap(inner);
+
+        await Assert.ThrowsAsync<VcsProviderException>(
+            () => provider.RepositoryExistsAsync(new RepositoryRef { Name = "core" }));
+
+        Assert.True(innerToken.IsCancellationRequested);
+    }
+
+    [Fact]
+    public async Task CallerCancellation_StillSurfacesOperationCanceledException()
+    {
+        using var cancellation = new CancellationTokenSource();
+        var inner = Substitute.For<IVcsProvider>();
+        inner.RepositoryExistsAsync(Arg.Any<RepositoryRef>(), Arg.Any<CancellationToken>())
+            .Returns(async callInfo =>
+            {
+                await Task.Delay(TimeSpan.FromSeconds(5), callInfo.Arg<CancellationToken>());
+                return true;
+            });
+
+        var provider = new TimeoutLayer(new TimeoutLayerOptions
+        {
+            Timeout = TimeSpan.FromSeconds(30),
+        }).Wrap(inner);
+
+        var task = provider.RepositoryExistsAsync(new RepositoryRef { Name = "core" }, cancellation.Token);
+        cancellation.Cancel();
+
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => task);
+    }
+
+    [Fact]
     public async Task SeedRepository_ThrowsTransientProviderException_WhenOperationDoesNotComplete()
     {
         var inner = Substitute.For<IVcsProvider>();

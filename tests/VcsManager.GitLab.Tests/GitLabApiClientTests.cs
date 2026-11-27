@@ -417,11 +417,211 @@ public sealed class GitLabApiClientTests
     }
 
     [Fact]
-    public void CreateHandler_DoesNotFollowRedirects()
+    public void CreateHandler_DoesNotFollowRedirectsAndRecyclesConnections()
     {
         using var handler = GitLabApiClient.CreateHandler();
 
         Assert.False(handler.AllowAutoRedirect);
+        Assert.Equal(TimeSpan.FromMinutes(2), handler.PooledConnectionLifetime);
+    }
+
+    [Fact]
+    public async Task ListProjects_FollowsSameOriginRedirectAndKeepsQuery()
+    {
+        var handler = new RecordingHandler(request =>
+            request.RequestUri!.AbsolutePath.EndsWith("/groups/old/projects", StringComparison.Ordinal)
+                ? RedirectResponse(
+                    HttpStatusCode.MovedPermanently,
+                    "https://gitlab.test/api/v4/groups/new/projects?page=1&per_page=5")
+                : JsonResponse("[]", ("X-Next-Page", "2")));
+        await using var client = CreateClient(handler);
+
+        var page = await client.ListProjectsAsync(
+            "old",
+            new RepositoryQuery(),
+            new PaginationOptions { Page = 1, PageSize = 5 },
+            CancellationToken.None);
+
+        Assert.True(page.HasNextPage);
+        Assert.Equal(2, handler.Requests.Count);
+        Assert.Equal("/api/v4/groups/new/projects", handler.LastRequest!.RequestUri!.AbsolutePath);
+        Assert.Equal("5", ParseQuery(handler.LastRequest.RequestUri)["per_page"]);
+        Assert.Equal("test-token", handler.LastRequest.Headers.GetValues("PRIVATE-TOKEN").Single());
+    }
+
+    [Fact]
+    public async Task ListMergeRequests_FollowsSameOriginRedirect()
+    {
+        var handler = new RecordingHandler(request =>
+            request.RequestUri!.AbsolutePath.Contains("%2F", StringComparison.Ordinal)
+                ? RedirectResponse(
+                    HttpStatusCode.MovedPermanently,
+                    "https://gitlab.test/api/v4/projects/42/merge_requests?state=all&page=1&per_page=30")
+                : JsonResponse("[]", ("X-Total", "0")));
+        await using var client = CreateClient(handler);
+
+        var page = await client.ListMergeRequestsAsync(
+            "group/old-name",
+            new PullRequestQuery(),
+            new PaginationOptions(),
+            CancellationToken.None);
+
+        Assert.Empty(page.Items);
+        Assert.Equal(0, page.TotalCount);
+        Assert.Equal("/api/v4/projects/42/merge_requests", handler.LastRequest!.RequestUri!.AbsolutePath);
+    }
+
+    [Fact]
+    public async Task ListProjects_DoesNotFollowCrossOriginRedirect()
+    {
+        var handler = new RecordingHandler(_ => RedirectResponse(
+            HttpStatusCode.MovedPermanently,
+            "https://other.test/api/v4/projects"));
+        await using var client = CreateClient(handler);
+
+        var exception = await Assert.ThrowsAsync<GitLabApiException>(() => client.ListProjectsAsync(
+            null,
+            new RepositoryQuery(),
+            new PaginationOptions(),
+            CancellationToken.None));
+
+        Assert.Equal(HttpStatusCode.MovedPermanently, exception.StatusCode);
+        Assert.Single(handler.Requests);
+    }
+
+    [Fact]
+    public async Task ListProjects_WithRedirectLoop_ThrowsProviderException()
+    {
+        var handler = new RecordingHandler(_ => RedirectResponse(
+            HttpStatusCode.MovedPermanently,
+            "https://gitlab.test/api/v4/projects"));
+        await using var client = CreateClient(handler);
+
+        await Assert.ThrowsAsync<VcsProviderException>(() => client.ListProjectsAsync(
+            null,
+            new RepositoryQuery(),
+            new PaginationOptions(),
+            CancellationToken.None));
+    }
+
+    [Fact]
+    public async Task Writes_DoNotFollowSameOriginRedirects()
+    {
+        var handler = new RecordingHandler(_ => RedirectResponse(
+            HttpStatusCode.TemporaryRedirect,
+            "https://gitlab.test/api/v4/projects/42"));
+        await using var client = CreateClient(handler);
+
+        var closeException = await Assert.ThrowsAsync<GitLabApiException>(
+            () => client.CloseMergeRequestAsync("group/project", 2, CancellationToken.None));
+        var deleteException = await Assert.ThrowsAsync<GitLabApiException>(
+            () => client.DeleteProjectAsync("group/project", CancellationToken.None));
+
+        Assert.Equal(HttpStatusCode.TemporaryRedirect, closeException.StatusCode);
+        Assert.Equal(HttpStatusCode.TemporaryRedirect, deleteException.StatusCode);
+        Assert.Equal(2, handler.Requests.Count);
+    }
+
+    [Theory]
+    [InlineData("\"marked_for_deletion_on\": \"2026-10-26\"", true)]
+    [InlineData("\"marked_for_deletion_at\": \"2026-10-26\"", true)]
+    [InlineData("\"marked_for_deletion_on\": \"2026-10-26\", \"marked_for_deletion_at\": \"2026-10-26\"", true)]
+    [InlineData("\"marked_for_deletion_on\": null, \"marked_for_deletion_at\": null", false)]
+    [InlineData("\"archived\": false", false)]
+    public async Task GetProject_ReadsCurrentAndDeprecatedDeletionMarker(string marker, bool expectedDeleted)
+    {
+        var handler = new RecordingHandler(_ => JsonResponse($$"""
+            {
+              "id": 42,
+              "name": "Project",
+              "path": "project",
+              "path_with_namespace": "group/project",
+              "web_url": "https://gitlab.test/group/project",
+              "visibility": "private",
+              {{marker}}
+            }
+            """));
+        await using var client = CreateClient(handler);
+
+        var project = await client.GetProjectAsync("group/project", CancellationToken.None);
+
+        Assert.Equal(expectedDeleted, project.IsDeleted);
+    }
+
+    [Fact]
+    public async Task Request_WhenTimeoutElapses_ThrowsTaskCanceledExceptionMappedAsTransient()
+    {
+        var handler = new HangingHandler();
+        await using var client = new GitLabApiClient(
+            new GitLabOptions
+            {
+                Token = "test-token",
+                BaseUrl = "https://gitlab.test",
+                RequestTimeout = TimeSpan.FromMilliseconds(50),
+            },
+            handler);
+
+        var exception = await Assert.ThrowsAnyAsync<OperationCanceledException>(
+            () => client.GetProjectAsync("group/project", CancellationToken.None));
+
+        var mapped = Assert.IsType<VcsProviderException>(
+            GitLabExceptionMapper.MapOperation(exception, "GetRepository"));
+        Assert.True(mapped.IsTransient);
+    }
+
+    [Fact]
+    public async Task NonSuccessResponse_StoresOnlyBoundedBody()
+    {
+        var handler = new RecordingHandler(_ => new HttpResponseMessage(HttpStatusCode.BadRequest)
+        {
+            Content = new StringContent(new string('x', 50_000)),
+        });
+        await using var client = CreateClient(handler);
+
+        var exception = await Assert.ThrowsAsync<GitLabApiException>(
+            () => client.GetProjectAsync("group/project", CancellationToken.None));
+
+        Assert.Equal(GitLabApiException.MaxResponseBodyLength, exception.ResponseBody.Length);
+    }
+
+    [Fact]
+    public async Task NonSuccessResponse_WithHttpDateRetryAfter_ReturnsPositiveDelay()
+    {
+        var handler = new RecordingHandler(_ =>
+        {
+            var response = new HttpResponseMessage(HttpStatusCode.TooManyRequests);
+            response.Headers.RetryAfter = new System.Net.Http.Headers.RetryConditionHeaderValue(
+                DateTimeOffset.UtcNow.AddMinutes(5));
+            return response;
+        });
+        await using var client = CreateClient(handler);
+
+        var exception = await Assert.ThrowsAsync<GitLabApiException>(
+            () => client.GetProjectAsync("group/project", CancellationToken.None));
+
+        Assert.InRange(exception.RetryAfter!.Value, TimeSpan.FromMinutes(4), TimeSpan.FromMinutes(5));
+    }
+
+    [Theory]
+    [InlineData(PullRequestState.Draft, "yes")]
+    [InlineData(PullRequestState.Open, "no")]
+    [InlineData(PullRequestState.Closed, null)]
+    [InlineData(null, null)]
+    public async Task ListMergeRequests_FiltersDraftStateServerSide(
+        PullRequestState? state,
+        string? expectedWip)
+    {
+        var handler = new RecordingHandler(_ => JsonResponse("[]"));
+        await using var client = CreateClient(handler);
+
+        await client.ListMergeRequestsAsync(
+            "group/project",
+            new PullRequestQuery { State = state },
+            new PaginationOptions(),
+            CancellationToken.None);
+
+        var query = ParseQuery(handler.LastRequest!.RequestUri!);
+        Assert.Equal(expectedWip, query.GetValueOrDefault("wip"));
     }
 
     [Fact]
@@ -694,6 +894,17 @@ public sealed class GitLabApiClientTests
         }
 
         return result;
+    }
+
+    private sealed class HangingHandler : HttpMessageHandler
+    {
+        protected override async Task<HttpResponseMessage> SendAsync(
+            HttpRequestMessage request,
+            CancellationToken cancellationToken)
+        {
+            await Task.Delay(Timeout.Infinite, cancellationToken);
+            throw new InvalidOperationException("unreachable");
+        }
     }
 
     private sealed class RecordingHandler : HttpMessageHandler

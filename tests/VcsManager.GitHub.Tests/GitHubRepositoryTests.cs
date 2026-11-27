@@ -145,6 +145,40 @@ public sealed class GitHubRepositoryTests
         await client.DidNotReceiveWithAnyArgs().GetRepositoryAsync(default!, default!, default);
     }
 
+    [Theory]
+    [InlineData("..")]
+    [InlineData(".")]
+    [InlineData("bad/owner")]
+    [InlineData("bad owner")]
+    public async Task ListRepositories_WithInvalidOwner_ThrowsArgumentException(string owner)
+    {
+        var (provider, client) = CreateProvider();
+
+        await Assert.ThrowsAsync<ArgumentException>(
+            () => provider.ListRepositoriesAsync(new RepositoryQuery { Owner = owner }));
+
+        await client.DidNotReceiveWithAnyArgs().ListRepositoriesAsync(
+            default,
+            default!,
+            default!,
+            default);
+    }
+
+    [Fact]
+    public async Task ListRepositories_WithInvalidDefaultOwner_ThrowsArgumentException()
+    {
+        var (provider, client) = CreateProvider(
+            new GitHubOptions { Token = "test-token", DefaultOwner = ".." });
+
+        await Assert.ThrowsAsync<ArgumentException>(() => provider.ListRepositoriesAsync());
+
+        await client.DidNotReceiveWithAnyArgs().ListRepositoriesAsync(
+            default,
+            default!,
+            default!,
+            default);
+    }
+
     [Fact]
     public async Task GetRepository_WithInvalidDefaultOwner_ThrowsArgumentException()
     {

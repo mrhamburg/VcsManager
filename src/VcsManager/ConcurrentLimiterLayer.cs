@@ -14,7 +14,14 @@ public sealed class ConcurrentLimiterLayer : IVcsProviderLayer
     /// <exception cref="ArgumentOutOfRangeException">A configured limit is outside its valid range.</exception>
     public ConcurrentLimiterLayer(ConcurrentLimiterLayerOptions? options = null)
     {
-        _options = options ?? new ConcurrentLimiterLayerOptions();
+        // Copy the values so that later changes to the caller's options object
+        // cannot bypass the validation below.
+        var source = options ?? new ConcurrentLimiterLayerOptions();
+        _options = new ConcurrentLimiterLayerOptions
+        {
+            MaxConcurrentRequests = source.MaxConcurrentRequests,
+            AcquireTimeout = source.AcquireTimeout,
+        };
 
         if (_options.MaxConcurrentRequests <= 0)
         {
@@ -54,14 +61,14 @@ public sealed class ConcurrentLimiterLayer : IVcsProviderLayer
             string operation,
             string? repository,
             int? pullRequestNumber,
-            Func<CancellationToken, Task<T>> call,
+            Func<CancellationToken, Task<T>> providerCall,
             CancellationToken cancellationToken)
         {
-            await AcquireAsync(cancellationToken);
+            await AcquireAsync(cancellationToken).ConfigureAwait(false);
 
             try
             {
-                return await call(cancellationToken);
+                return await providerCall(cancellationToken).ConfigureAwait(false);
             }
             finally
             {
@@ -69,18 +76,14 @@ public sealed class ConcurrentLimiterLayer : IVcsProviderLayer
             }
         }
 
-        public override ValueTask DisposeAsync()
-        {
-            // The semaphore is not disposed: operations that are still running
-            // must be able to release it. It holds no unmanaged resources.
-            return base.DisposeAsync();
-        }
+        // DisposeAsync intentionally does not dispose the semaphore: operations that
+        // are still running must be able to release it. It holds no unmanaged resources.
 
         private async Task AcquireAsync(CancellationToken cancellationToken)
         {
             if (_acquireTimeout is not { } acquireTimeout)
             {
-                await _semaphore.WaitAsync(cancellationToken);
+                await _semaphore.WaitAsync(cancellationToken).ConfigureAwait(false);
                 return;
             }
 
@@ -89,7 +92,7 @@ public sealed class ConcurrentLimiterLayer : IVcsProviderLayer
 
             try
             {
-                await _semaphore.WaitAsync(timeoutSource.Token);
+                await _semaphore.WaitAsync(timeoutSource.Token).ConfigureAwait(false);
             }
             catch (OperationCanceledException)
                 when (timeoutSource.IsCancellationRequested && !cancellationToken.IsCancellationRequested)

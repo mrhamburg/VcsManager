@@ -125,8 +125,11 @@ public sealed class GiteaMergeAndCloseTests
                 7));
     }
 
-    [Fact]
-    public async Task MergePullRequest_WhenAlreadyMerged_ReturnsUnchanged()
+    [Theory]
+    [InlineData(PullRequestState.Merged)]
+    [InlineData(PullRequestState.Closed)]
+    public async Task MergePullRequest_WhenNotOpen_ThrowsConflictWithoutMerging(
+        PullRequestState state)
     {
         var (provider, client) = CreateProvider();
 
@@ -135,37 +138,19 @@ public sealed class GiteaMergeAndCloseTests
                 Arg.Any<string>(),
                 Arg.Any<int>(),
                 Arg.Any<CancellationToken>())
-            .Returns(TestData.PullRequest(state: PullRequestState.Merged));
+            .Returns(TestData.PullRequest(state: state));
 
-        var merged = await provider.MergePullRequestAsync(
-            GiteaPullRequestTests.CreateRepositoryRef(),
-            7);
+        await Assert.ThrowsAsync<VcsConflictException>(
+            () => provider.MergePullRequestAsync(
+                GiteaPullRequestTests.CreateRepositoryRef(),
+                7));
 
-        Assert.Equal(PullRequestState.Merged, merged.State);
         await client.DidNotReceive().MergePullRequestAsync(
             Arg.Any<string>(),
             Arg.Any<string>(),
             Arg.Any<int>(),
             Arg.Any<MergePullRequestRequest>(),
             Arg.Any<CancellationToken>());
-    }
-
-    [Fact]
-    public async Task MergePullRequest_WhenClosed_ThrowsConflict()
-    {
-        var (provider, client) = CreateProvider();
-
-        client.GetPullRequestAsync(
-                Arg.Any<string>(),
-                Arg.Any<string>(),
-                Arg.Any<int>(),
-                Arg.Any<CancellationToken>())
-            .Returns(TestData.PullRequest(state: PullRequestState.Closed));
-
-        await Assert.ThrowsAsync<VcsConflictException>(
-            () => provider.MergePullRequestAsync(
-                GiteaPullRequestTests.CreateRepositoryRef(),
-                7));
     }
 
     [Fact]

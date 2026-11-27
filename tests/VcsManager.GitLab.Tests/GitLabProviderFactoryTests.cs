@@ -73,6 +73,72 @@ public sealed class GitLabProviderFactoryTests
     }
 
     [Fact]
+    public void MapConfiguration_WithRequestTimeout_MapsTimeout()
+    {
+        var options = GitLabProviderFactory.MapConfiguration(new Dictionary<string, string>
+        {
+            ["token"] = "test-token",
+            ["request.timeout"] = "00:00:30",
+        });
+
+        Assert.Equal(TimeSpan.FromSeconds(30), options.RequestTimeout);
+    }
+
+    [Fact]
+    public void RequestTimeout_DefaultsToOneHundredSeconds()
+    {
+        Assert.Equal(TimeSpan.FromSeconds(100), new GitLabOptions().RequestTimeout);
+    }
+
+    [Theory]
+    [InlineData("00:00:00")]
+    [InlineData("-00:00:01")]
+    public void Create_WithNonPositiveRequestTimeout_ThrowsArgumentException(string timeout)
+    {
+        var factory = new GitLabProviderFactory();
+
+        Assert.Throws<ArgumentException>(() => factory.Create(new Dictionary<string, string>
+        {
+            ["token"] = "test-token",
+            ["request.timeout"] = timeout,
+        }));
+    }
+
+    [Theory]
+    [InlineData("https://user:secret@gitlab.example.com")]
+    [InlineData("https://user@gitlab.example.com")]
+    [InlineData("https://gitlab.example.com?token=abc")]
+    [InlineData("https://gitlab.example.com/#fragment")]
+    [InlineData("https://gitlab.example.com/?")]
+    [InlineData("https://gitlab.example.com/#")]
+    public void Create_WithUserInfoQueryOrFragmentInBaseUrl_ThrowsArgumentException(string baseUrl)
+    {
+        var factory = new GitLabProviderFactory();
+
+        var exception = Assert.Throws<ArgumentException>(() => factory.Create(new Dictionary<string, string>
+        {
+            ["token"] = "test-token",
+            ["base.url"] = baseUrl,
+        }));
+
+        Assert.DoesNotContain("secret", exception.Message, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task Create_WithPlainHttpBaseUrl_IsAllowedForSelfHostedInstances()
+    {
+        var factory = new GitLabProviderFactory();
+
+        await using var provider = factory.Create(new Dictionary<string, string>
+        {
+            ["token"] = "test-token",
+            ["base.url"] = "http://gitlab.internal:8080",
+        });
+
+        Assert.IsType<GitLabProvider>(provider);
+    }
+
+    [Fact]
     public void Create_WithoutToken_ThrowsClearArgumentException()
     {
         var factory = new GitLabProviderFactory();

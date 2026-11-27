@@ -3,6 +3,12 @@ namespace VcsManager;
 /// <summary>
 /// Represents one page of results from a provider.
 /// </summary>
+/// <remarks>
+/// Some providers apply certain filters on the client after fetching a page, so a page can
+/// contain fewer items than <see cref="PageSize"/> while <see cref="HasNextPage"/> is
+/// <see langword="true"/>. Callers must keep requesting pages until
+/// <see cref="HasNextPage"/> is <see langword="false"/>.
+/// </remarks>
 /// <typeparam name="T">The item type.</typeparam>
 public record PagedResult<T>
 {

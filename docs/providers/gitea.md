@@ -99,6 +99,13 @@ var provider = new VcsProviderBuilder()
 The token is sent in the `Authorization: token <token>` header. VcsManager does
 not log or include it in exception messages.
 
+The base URL must not contain user information, a query string, or a fragment.
+HTTP URLs are accepted for self-hosted instances, but HTTP sends the access
+token in cleartext, so use HTTPS unless the network is trusted. The provider does
+not follow HTTP redirects, so the token is never replayed to another location. A
+base URL that redirects (for example from HTTP to HTTPS) fails; configure the
+final URL.
+
 ## Token scopes and permissions
 
 Create an access token in **Settings > Applications**. The minimum scopes are:
@@ -124,16 +131,20 @@ Gitea repositories use `{owner}/{name}`. The mapping is:
 | `Project` | Unsupported. Gitea has no project or subgroup level. |
 | `Name` | Repository name. |
 
-The provider URL-encodes owner and repository names. A request that sets
-`Project` is rejected with a validation error instead of silently ignoring it.
+The provider URL-encodes owner and repository names. The names `.` and `..` are
+rejected with `ArgumentException` because URI resolution would treat them as
+relative path segments. A request that sets `Project` is rejected with a
+validation error instead of silently ignoring it.
 
 ## List repositories
 
 `ListRepositoriesAsync` selects the endpoint from the owner:
 
-- With an organization owner, it lists `GET /orgs/{owner}/repos`.
-- With a user owner, it resolves the user ID and lists with
-  `GET /repos/search?uid={id}`.
+- With an owner (user or organization), it resolves the owner ID and lists with
+  `GET /repos/search?uid={id}&exclusive=true`. `exclusive=true` limits the result
+  to repositories the owner owns, so repositories of other owners that the owner
+  collaborates on are not returned. The organization endpoint
+  `GET /orgs/{owner}/repos` is not used because it supports no filters.
 - Without an owner, it lists `GET /repos/search` for repositories visible to the
   token.
 
@@ -141,9 +152,14 @@ Supported filters:
 
 | Filter | Gitea behavior |
 | --- | --- |
-| `NameContains` | Sent as `q` for search endpoints, and applied to the returned page for organization listings. |
+| `NameContains` | Sent as `q` with `includeDesc=false`, so only repository names match. |
 | `IncludeArchived` | Sent as `archived=false` by default. Archived repositories are included when the value is `true`. |
 | `Visibility` | Sent as `is_private=true` for `Private` and `is_private=false` for `Public`. `Internal` is rejected with a validation error. |
+
+All three filters are applied on the server, so pages and `HasNextPage` reflect
+the filtered result. The provider also drops items that do not match the filters
+from the returned page, as a safeguard for Gitea versions that ignore a search
+parameter; in that case a page can hold fewer items than `PageSize`.
 
 `PagedResult.PageSize` is the effective page size. Gitea caps `limit` at 50, so
 a request for more than 50 returns 50 items per page and reports `PageSize = 50`.
@@ -156,11 +172,13 @@ available.
 
 ## Repository operations
 
-`CreateRepositoryAsync` requires an owner from `Owner` or `DefaultOwner`. It uses
-`POST /orgs/{org}/repos` for an organization and `POST /user/repos` for a user.
-The user endpoint creates the repository under the authenticated token's account.
-When the owner is a user, the provider verifies that the owner is the token user
-and throws `VcsUnsupportedOperationException` for any other user.
+`CreateRepositoryAsync` requires an owner from `Owner` or `DefaultOwner`. The
+provider reads `GET /user` once. When the owner matches the token user's login
+(case-insensitive), it uses `POST /user/repos`, which creates the repository
+under the token's account. Any other owner uses `POST /orgs/{org}/repos`, and
+Gitea reports an unknown organization or a missing permission itself. Creating a
+repository for a different user is therefore not possible; Gitea answers with a
+not found or authorization error from the organization endpoint.
 
 `Description`, `DefaultBranch`, and `InitializeWithReadme` map to the Gitea
 create-repository fields. `InitializeWithReadme` creates an initial commit.
@@ -195,10 +213,15 @@ starts with `WIP:` is not changed.
 
 | Filter | Gitea behavior |
 | --- | --- |
-| `State` | Sent as `open`, `closed`, or `all`. `Merged` uses `closed` and is filtered on the returned page. |
-| `Author` | Sent as `poster`. |
-| `TargetBranch` | Sent as `base_branch`. |
+| `State` | Sent as `open`, `closed`, or `all`. Gitea cannot separate `Open` from `Draft` or `Closed` from `Merged`, so `Draft` and `Merged` are filtered on the returned page. |
+| `Author` | Sent as `poster`, and matched again on the returned page. |
+| `TargetBranch` | Sent as `base_branch`, and matched again on the returned page. |
 | `SourceBranch` | Applied to the returned page. Gitea has no source-branch list parameter. |
+
+Because the filters that Gitea cannot apply run after paging, a page can hold
+fewer items than `PageSize` while `HasNextPage` is `true`. This happens when
+`State` is `Draft` or `Merged`, or when `SourceBranch` is set. Keep requesting
+the next page until `HasNextPage` is `false`.
 
 A merged pull request has `state = closed` and `merged = true`. The provider
 checks the `merged` flag before the state, so it reports
@@ -235,8 +258,9 @@ again to return its merged state.
   repository settings.
 - A disabled merge style, a conflict, an archived repository, or an invalid
   transition returns `VcsConflictException`.
-- A pull request that is already merged is returned unchanged. A closed pull
-  request cannot be merged and returns `VcsConflictException`.
+- A pull request that is already merged or closed cannot be merged and throws
+  `VcsConflictException`, the same as GitHub, GitLab, and Azure DevOps. Only
+  close is idempotent (ADR-0008); merge is not.
 - A missing pull request returns `PullRequestNotFoundException`.
 
 Gitea also supports `rebase-merge`, `fast-forward-only`, and `manually-merged`
@@ -254,12 +278,18 @@ idempotent. A merged pull request is returned in `PullRequestState.Merged`.
 | 401 Unauthorized | `VcsAuthenticationException` |
 | 403 Forbidden | `VcsAuthorizationException` |
 | 404 Not Found | `RepositoryNotFoundException` or `PullRequestNotFoundException` |
-| 405 Method Not Allowed | `VcsConflictException` |
+| 405 Method Not Allowed | `VcsUnsupportedOperationException` |
 | 409 Conflict | `VcsConflictException` |
 | 422 Unprocessable Entity | `VcsConflictException` |
 | 423 Locked (archived repository) | `VcsConflictException` |
 | 429 Too Many Requests | `VcsRateLimitException` with `RetryAfter` when Gitea supplies it |
-| 5xx | `VcsProviderException` |
+| 5xx | `VcsProviderException` (transient) |
+| Request timeout | `VcsProviderException` (transient) |
+| 2xx response that is not JSON (wrong base URL, proxy sign-in page) | `VcsProviderException` without the response body |
+
+Caller cancellation is never mapped: it surfaces as `OperationCanceledException`.
+The provider keeps at most 4 KB of an error response body internally and never
+includes it in exception messages.
 
 ## Code sample
 

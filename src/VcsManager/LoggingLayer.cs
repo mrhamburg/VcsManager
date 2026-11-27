@@ -9,7 +9,8 @@ namespace VcsManager;
 /// </summary>
 public sealed class LoggingLayer : IVcsProviderLayer
 {
-    private readonly LoggingLayerOptions _options;
+    private readonly IVcsProviderLogger _logger;
+    private readonly string _providerName;
 
     /// <summary>
     /// Initializes a new instance of the <see cref="LoggingLayer"/> class.
@@ -19,60 +20,75 @@ public sealed class LoggingLayer : IVcsProviderLayer
     /// <exception cref="ArgumentException">The provider name is empty or whitespace.</exception>
     public LoggingLayer(LoggingLayerOptions? options = null)
     {
-        _options = options ?? new LoggingLayerOptions();
-        ArgumentNullException.ThrowIfNull(_options.Logger);
-        ArgumentException.ThrowIfNullOrWhiteSpace(_options.ProviderName);
+        // Copy the values so that later changes to the caller's options object
+        // cannot bypass the validation below.
+        var source = options ?? new LoggingLayerOptions();
+        ArgumentNullException.ThrowIfNull(source.Logger);
+        ArgumentException.ThrowIfNullOrWhiteSpace(source.ProviderName);
+        _logger = source.Logger;
+        _providerName = source.ProviderName;
     }
 
     /// <inheritdoc/>
     public IVcsProvider Wrap(IVcsProvider inner)
     {
         ArgumentNullException.ThrowIfNull(inner);
-        return new LoggingProvider(inner, _options);
+        return new LoggingProvider(inner, _logger, _providerName);
     }
 
-    private sealed class LoggingProvider(IVcsProvider inner, LoggingLayerOptions options)
+    private sealed class LoggingProvider(IVcsProvider inner, IVcsProviderLogger logger, string providerName)
         : VcsProviderDecorator(inner)
     {
-        private readonly IVcsProviderLogger _logger = options.Logger;
-        private readonly string _providerName = options.ProviderName;
-
         protected override async Task<T> ExecuteAsync<T>(
             string operation,
             string? repository,
             int? pullRequestNumber,
-            Func<CancellationToken, Task<T>> call,
+            Func<CancellationToken, Task<T>> providerCall,
             CancellationToken cancellationToken)
         {
             var context = new VcsProviderLogContext
             {
-                ProviderName = _providerName,
+                ProviderName = providerName,
                 Operation = operation,
                 Repository = repository,
                 PullRequestNumber = pullRequestNumber,
             };
 
             var started = Stopwatch.GetTimestamp();
-            _logger.LogStart(context with { Outcome = "start" });
+            Log(() => logger.LogStart(context with { Outcome = "start" }));
 
             T result;
             try
             {
-                result = await call(cancellationToken);
+                result = await providerCall(cancellationToken).ConfigureAwait(false);
             }
             catch (Exception exception)
             {
-                _logger.LogFailure(
+                Log(() => logger.LogFailure(
                     context with { Outcome = "failure" },
                     Stopwatch.GetElapsedTime(started),
-                    exception.GetType().Name);
+                    exception.GetType().Name));
                 throw;
             }
 
-            _logger.LogSuccess(
+            Log(() => logger.LogSuccess(
                 context with { Outcome = "success" },
-                Stopwatch.GetElapsedTime(started));
+                Stopwatch.GetElapsedTime(started)));
             return result;
+        }
+
+        // A logger failure must neither fail a succeeded operation nor mask the
+        // original exception of a failed one.
+        private static void Log(Action log)
+        {
+            try
+            {
+                log();
+            }
+            catch (Exception)
+            {
+                // Intentionally ignored.
+            }
         }
     }
 }

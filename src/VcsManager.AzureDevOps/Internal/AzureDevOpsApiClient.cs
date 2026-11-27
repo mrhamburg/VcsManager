@@ -12,12 +12,16 @@ namespace VcsManager.AzureDevOps.Internal;
 internal sealed class AzureDevOpsApiClient : IAzureDevOpsApiClient
 {
     private const string ProductName = "VcsManager";
+    private const int MaxErrorBodyLength = 4096;
+    private const int CompletionPollAttempts = 5;
+    private static readonly TimeSpan DefaultCompletionPollDelay = TimeSpan.FromSeconds(1);
 
     private readonly GitHttpClient _gitClient;
     private readonly HttpClient _restClient;
     private readonly AzureDevOpsOptions _options;
     private readonly string _organization;
     private readonly string _organizationUrl;
+    private readonly TimeSpan _completionPollDelay;
 
     public AzureDevOpsApiClient(AzureDevOpsOptions options)
         : this(options, CreateGitClient(options), CreateRestClient(options))
@@ -27,7 +31,8 @@ internal sealed class AzureDevOpsApiClient : IAzureDevOpsApiClient
     internal AzureDevOpsApiClient(
         AzureDevOpsOptions options,
         GitHttpClient gitClient,
-        HttpClient restClient)
+        HttpClient restClient,
+        TimeSpan? completionPollDelay = null)
     {
         ArgumentNullException.ThrowIfNull(options);
         ArgumentNullException.ThrowIfNull(gitClient);
@@ -37,6 +42,7 @@ internal sealed class AzureDevOpsApiClient : IAzureDevOpsApiClient
         _options = options;
         _gitClient = gitClient;
         _restClient = restClient;
+        _completionPollDelay = completionPollDelay ?? DefaultCompletionPollDelay;
         _organization = options.GetOrganizationName();
         _organizationUrl = options.OrganizationUrl
             ?? throw new InvalidOperationException(
@@ -57,7 +63,7 @@ internal sealed class AzureDevOpsApiClient : IAzureDevOpsApiClient
             project,
             sourceRef: null,
             userState: null,
-            cancellationToken: cancellationToken);
+            cancellationToken: cancellationToken).ConfigureAwait(false);
 
         return MapRepository(created, project);
     }
@@ -69,8 +75,7 @@ internal sealed class AzureDevOpsApiClient : IAzureDevOpsApiClient
         CancellationToken cancellationToken)
     {
         var repositoryPath =
-            $"{Uri.EscapeDataString(project.Trim())}/_apis/git/repositories/" +
-            $"{Uri.EscapeDataString(name.Trim())}";
+            $"{EncodeSegment(project)}/_apis/git/repositories/{EncodeSegment(name)}";
 
         var refs = await SendRestAsync<AzureDevOpsRefListResponse>(
             ProviderHttp.AddQuery(
@@ -80,7 +85,7 @@ internal sealed class AzureDevOpsApiClient : IAzureDevOpsApiClient
                     ["api-version"] = _options.ApiVersion,
                     ["filter"] = "heads/",
                 }),
-            cancellationToken);
+            cancellationToken).ConfigureAwait(false);
 
         if (refs.Value is { Count: > 0 })
         {
@@ -94,7 +99,7 @@ internal sealed class AzureDevOpsApiClient : IAzureDevOpsApiClient
             [
                 new AzureDevOpsRefUpdate
                 {
-                    Name = $"refs/heads/{request.Branch}",
+                    Name = AzureDevOpsRefs.ToRef(request.Branch),
                     OldObjectId = new string('0', 40),
                 },
             ],
@@ -128,7 +133,7 @@ internal sealed class AzureDevOpsApiClient : IAzureDevOpsApiClient
                     ["api-version"] = _options.ApiVersion,
                 }),
             push,
-            cancellationToken);
+            cancellationToken).ConfigureAwait(false);
     }
 
     public async Task<AzureDevOpsRepository> GetRepositoryAsync(
@@ -141,7 +146,7 @@ internal sealed class AzureDevOpsApiClient : IAzureDevOpsApiClient
             name,
             includeParent: null,
             userState: null,
-            cancellationToken: cancellationToken);
+            cancellationToken: cancellationToken).ConfigureAwait(false);
 
         return MapRepository(repository, project);
     }
@@ -156,13 +161,13 @@ internal sealed class AzureDevOpsApiClient : IAzureDevOpsApiClient
             name,
             includeParent: null,
             userState: null,
-            cancellationToken: cancellationToken);
+            cancellationToken: cancellationToken).ConfigureAwait(false);
 
         await _gitClient.DeleteRepositoryAsync(
             project,
             repository.Id,
             userState: null,
-            cancellationToken: cancellationToken);
+            cancellationToken: cancellationToken).ConfigureAwait(false);
     }
 
     public async Task<AzureDevOpsPage<AzureDevOpsRepository>> ListRepositoriesAsync(
@@ -172,7 +177,8 @@ internal sealed class AzureDevOpsApiClient : IAzureDevOpsApiClient
         CancellationToken cancellationToken)
     {
         // The REST API 7.1 repository listing returns all repositories and does
-        // not support $top or $skip, so the page is cut on the client.
+        // not support $top or $skip, so the query filters and the page are
+        // applied on the client, filters first.
         var parameters = new Dictionary<string, string>(StringComparer.Ordinal)
         {
             ["api-version"] = _options.ApiVersion,
@@ -180,25 +186,26 @@ internal sealed class AzureDevOpsApiClient : IAzureDevOpsApiClient
 
         var path = string.IsNullOrWhiteSpace(project)
             ? "_apis/git/repositories"
-            : $"{Uri.EscapeDataString(project.Trim())}/_apis/git/repositories";
+            : $"{EncodeSegment(project)}/_apis/git/repositories";
 
         var response = await SendRestAsync<AzureDevOpsRepositoryListResponse>(
             ProviderHttp.AddQuery(path, parameters),
-            cancellationToken);
+            cancellationToken).ConfigureAwait(false);
 
-        var items = response.Value
+        // Azure DevOps has no archive flag and reports every repository as private.
+        var matches = response.Value
+            .Where(repository => MatchesQuery(repository, query))
+            .ToArray();
+
+        var items = matches
             .Skip(GetSkip(pagination))
-            .Take(pagination.PageSize + 1)
+            .Take(pagination.PageSize)
             .Select(repository => MapRepository(repository, project))
             .ToArray();
 
-        var hasNextPage = items.Length > pagination.PageSize;
-        if (hasNextPage)
-        {
-            items = items[..pagination.PageSize];
-        }
+        var hasNextPage = (long)GetSkip(pagination) + pagination.PageSize < matches.Length;
 
-        return new AzureDevOpsPage<AzureDevOpsRepository>(items, hasNextPage, TotalCount: null);
+        return new AzureDevOpsPage<AzureDevOpsRepository>(items, hasNextPage, matches.Length);
     }
 
     public async Task<AzureDevOpsPullRequest> CreatePullRequestAsync(
@@ -220,7 +227,7 @@ internal sealed class AzureDevOpsApiClient : IAzureDevOpsApiClient
             repositoryName,
             supportsIterations: null,
             userState: null,
-            cancellationToken: cancellationToken);
+            cancellationToken: cancellationToken).ConfigureAwait(false);
 
         return MapPullRequest(created, project, repositoryName);
     }
@@ -236,7 +243,7 @@ internal sealed class AzureDevOpsApiClient : IAzureDevOpsApiClient
             repositoryName,
             number,
             userState: null,
-            cancellationToken: cancellationToken);
+            cancellationToken: cancellationToken).ConfigureAwait(false);
 
         return MapPullRequest(pullRequest, project, repositoryName);
     }
@@ -267,7 +274,7 @@ internal sealed class AzureDevOpsApiClient : IAzureDevOpsApiClient
             skip: GetSkip(pagination),
             top: pagination.PageSize + 1,
             userState: null,
-            cancellationToken: cancellationToken);
+            cancellationToken: cancellationToken).ConfigureAwait(false);
 
         var items = pullRequests
             .Select(pullRequest => MapPullRequest(pullRequest, project, repositoryName))
@@ -309,7 +316,24 @@ internal sealed class AzureDevOpsApiClient : IAzureDevOpsApiClient
             repositoryName,
             number,
             userState: null,
-            cancellationToken: cancellationToken);
+            cancellationToken: cancellationToken).ConfigureAwait(false);
+
+        // Completion can run asynchronously, so the response may still say Active.
+        // Re-read a bounded number of times. If the pull request never completes
+        // (for example a merge failure), return the last state instead of throwing.
+        for (var attempt = 0;
+            attempt < CompletionPollAttempts &&
+            completed.Status is not (PullRequestStatus.Completed or PullRequestStatus.Abandoned);
+            attempt++)
+        {
+            await Task.Delay(_completionPollDelay, cancellationToken).ConfigureAwait(false);
+            completed = await _gitClient.GetPullRequestAsync(
+                project,
+                repositoryName,
+                number,
+                userState: null,
+                cancellationToken: cancellationToken).ConfigureAwait(false);
+        }
 
         return MapPullRequest(completed, project, repositoryName);
     }
@@ -328,7 +352,7 @@ internal sealed class AzureDevOpsApiClient : IAzureDevOpsApiClient
             repositoryName,
             number,
             userState: null,
-            cancellationToken: cancellationToken);
+            cancellationToken: cancellationToken).ConfigureAwait(false);
 
         return MapPullRequest(abandoned, project, repositoryName);
     }
@@ -355,7 +379,8 @@ internal sealed class AzureDevOpsApiClient : IAzureDevOpsApiClient
         ArgumentNullException.ThrowIfNull(options);
         options.Validate();
 
-        var client = new HttpClient { BaseAddress = options.CreateOrganizationUri() };
+        var handler = new SocketsHttpHandler { PooledConnectionLifetime = TimeSpan.FromMinutes(5) };
+        var client = new HttpClient(handler) { BaseAddress = options.CreateOrganizationUri() };
         var credential = Convert.ToBase64String(
             Encoding.UTF8.GetBytes($":{options.PersonalAccessToken}"));
         client.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Basic", credential);
@@ -375,11 +400,11 @@ internal sealed class AzureDevOpsApiClient : IAzureDevOpsApiClient
         CancellationToken cancellationToken)
     {
         using var request = new HttpRequestMessage(method, path);
-        using var response = await _restClient.SendAsync(request, cancellationToken);
+        using var response = await _restClient.SendAsync(request, cancellationToken).ConfigureAwait(false);
 
-        await ThrowIfFailedAsync(response, cancellationToken);
+        await ThrowIfFailedAsync(response, cancellationToken).ConfigureAwait(false);
 
-        var result = await response.Content.ReadFromJsonAsync(GetTypeInfo<T>(), cancellationToken);
+        var result = await response.Content.ReadFromJsonAsync(GetTypeInfo<T>(), cancellationToken).ConfigureAwait(false);
 
         return result ?? throw new VcsProviderException(
             "Azure DevOps returned an empty response body.");
@@ -395,9 +420,9 @@ internal sealed class AzureDevOpsApiClient : IAzureDevOpsApiClient
         {
             Content = JsonContent.Create(body, GetTypeInfo<TRequest>()),
         };
-        using var response = await _restClient.SendAsync(request, cancellationToken);
+        using var response = await _restClient.SendAsync(request, cancellationToken).ConfigureAwait(false);
 
-        await ThrowIfFailedAsync(response, cancellationToken);
+        await ThrowIfFailedAsync(response, cancellationToken).ConfigureAwait(false);
     }
 
     private static async Task ThrowIfFailedAsync(
@@ -414,12 +439,23 @@ internal sealed class AzureDevOpsApiClient : IAzureDevOpsApiClient
 
         if (!response.IsSuccessStatusCode)
         {
-            var body = await response.Content.ReadAsStringAsync(cancellationToken);
+            var body = await ReadErrorBodyAsync(response, cancellationToken).ConfigureAwait(false);
             throw new AzureDevOpsApiException(
                 response.StatusCode,
                 body,
                 ProviderHttp.GetRetryAfter(response));
         }
+    }
+
+    private static async Task<string> ReadErrorBodyAsync(
+        HttpResponseMessage response,
+        CancellationToken cancellationToken)
+    {
+        using var stream = await response.Content.ReadAsStreamAsync(cancellationToken).ConfigureAwait(false);
+        using var reader = new StreamReader(stream, Encoding.UTF8);
+        var buffer = new char[MaxErrorBodyLength];
+        var read = await reader.ReadBlockAsync(buffer.AsMemory(), cancellationToken).ConfigureAwait(false);
+        return new string(buffer, 0, read);
     }
 
     private static int GetSkip(PaginationOptions pagination)
@@ -478,6 +514,39 @@ internal sealed class AzureDevOpsApiClient : IAzureDevOpsApiClient
     private string BuildRepositoryWebUrl(string project, string name)
     {
         return $"{_organizationUrl.TrimEnd('/')}/{Uri.EscapeDataString(project)}/_git/{Uri.EscapeDataString(name)}";
+    }
+
+    /// <summary>
+    /// Trims and escapes a path segment. Values that URI resolution would treat
+    /// as relative navigation (<c>.</c> and <c>..</c>) are rejected.
+    /// </summary>
+    internal static string EncodeSegment(string value)
+    {
+        return Uri.EscapeDataString(RequireSegment(value, nameof(value)));
+    }
+
+    internal static string RequireSegment(string value, string parameterName)
+    {
+        var trimmed = value.Trim();
+        if (trimmed is "." or "..")
+        {
+            throw new ArgumentException(
+                "An Azure DevOps project or repository name cannot be '.' or '..'.",
+                parameterName);
+        }
+
+        return trimmed;
+    }
+
+    private static bool MatchesQuery(AzureDevOpsRepositoryResponse repository, RepositoryQuery query)
+    {
+        if (query.Visibility is { } visibility && visibility != VcsVisibility.Private)
+        {
+            return false;
+        }
+
+        return string.IsNullOrWhiteSpace(query.NameContains) ||
+            (repository.Name ?? string.Empty).Contains(query.NameContains, StringComparison.OrdinalIgnoreCase);
     }
 
     private static JsonTypeInfo<T> GetTypeInfo<T>()

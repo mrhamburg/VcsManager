@@ -2,8 +2,10 @@ using System.Net;
 using System.Text.Json;
 using Microsoft.TeamFoundation;
 using Microsoft.VisualStudio.Services.Common;
+using Microsoft.VisualStudio.Services.Security;
 using Microsoft.VisualStudio.Services.WebApi;
 using Microsoft.VisualStudio.Services.WebApi.Exceptions;
+using VcsManager.Internal;
 
 namespace VcsManager.AzureDevOps.Internal;
 
@@ -78,12 +80,14 @@ internal static class AzureDevOpsExceptionMapper
         {
             AzureDevOpsApiException api => MapStatus(
                 api.StatusCode,
+                operation,
                 message,
                 notFound,
                 conflictOnBadRequest,
                 api),
             VssServiceResponseException response => MapStatus(
                 response.HttpStatusCode,
+                operation,
                 message,
                 notFound,
                 conflictOnBadRequest,
@@ -102,6 +106,9 @@ internal static class AzureDevOpsExceptionMapper
             TeamFoundationServerUnauthorizedException unauthorized => new VcsAuthenticationException(
                 $"{message} {unauthorized.Message}".TrimEnd(),
                 unauthorized),
+            VssServiceException service when IsAccessDenied(service) => new VcsAuthorizationException(
+                $"{message} {service.Message}".TrimEnd(),
+                service),
             HttpRequestException http => new VcsProviderException(
                 $"{message} {http.Message}".TrimEnd(),
                 http,
@@ -123,6 +130,7 @@ internal static class AzureDevOpsExceptionMapper
 
     private static Exception MapStatus(
         HttpStatusCode statusCode,
+        string operation,
         string message,
         Func<Exception, Exception> notFound,
         bool conflictOnBadRequest,
@@ -133,6 +141,10 @@ internal static class AzureDevOpsExceptionMapper
             HttpStatusCode.Unauthorized => new VcsAuthenticationException(message, exception),
             HttpStatusCode.Forbidden => new VcsAuthorizationException(message, exception),
             HttpStatusCode.NotFound => notFound(exception),
+            HttpStatusCode.MethodNotAllowed => new VcsUnsupportedOperationException(
+                VcsProviderNames.AzureDevOps,
+                operation,
+                exception),
             HttpStatusCode.Conflict => new VcsConflictException(message, exception),
             HttpStatusCode.BadRequest when conflictOnBadRequest => new VcsConflictException(
                 message,
@@ -147,6 +159,15 @@ internal static class AzureDevOpsExceptionMapper
                 isTransient: true),
             _ => new VcsProviderException(message, exception),
         };
+    }
+
+    // The SDK reports permission failures that carry no HTTP status as a plain
+    // VssServiceException, so the Azure DevOps access-check type and the
+    // TF401027 "you need the GenericRead permission" message identify them.
+    private static bool IsAccessDenied(VssServiceException exception)
+    {
+        return exception is AccessCheckException ||
+            exception.Message.Contains("TF401027", StringComparison.Ordinal);
     }
 
     private static TimeSpan? GetRetryAfter(TooManyRequestsException exception)

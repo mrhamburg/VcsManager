@@ -62,7 +62,6 @@ public sealed class GitLabExceptionMapperTests
     [InlineData(HttpStatusCode.Forbidden, typeof(VcsAuthorizationException))]
     [InlineData(HttpStatusCode.MethodNotAllowed, typeof(VcsUnsupportedOperationException))]
     [InlineData(HttpStatusCode.Conflict, typeof(VcsConflictException))]
-    [InlineData(HttpStatusCode.UnprocessableEntity, typeof(VcsConflictException))]
     [InlineData(HttpStatusCode.NotAcceptable, typeof(VcsConflictException))]
     [InlineData(HttpStatusCode.TooManyRequests, typeof(VcsRateLimitException))]
     [InlineData(HttpStatusCode.InternalServerError, typeof(VcsProviderException))]
@@ -98,6 +97,49 @@ public sealed class GitLabExceptionMapperTests
             Repository);
 
         Assert.IsType<VcsConflictException>(mapped);
+    }
+
+    [Fact]
+    public void MapRepository_UnprocessableEntityWithAlreadyTaken_MapsToConflict()
+    {
+        var exception = ApiException(
+            HttpStatusCode.UnprocessableEntity,
+            "{\"message\":{\"name\":[\"has already been taken\"]}}");
+
+        var mapped = GitLabExceptionMapper.MapRepository(exception, "CreateRepository", Repository);
+
+        Assert.IsType<VcsConflictException>(mapped);
+    }
+
+    [Fact]
+    public void MapRepository_UnprocessableEntityValidation_MapsToProviderException()
+    {
+        var exception = ApiException(
+            HttpStatusCode.UnprocessableEntity,
+            "{\"message\":[\"Source branch does not exist\"]}");
+
+        var mapped = GitLabExceptionMapper.MapRepository(exception, "CreatePullRequest", Repository);
+
+        var providerException = Assert.IsType<VcsProviderException>(mapped);
+        Assert.False(providerException.IsTransient);
+    }
+
+    [Fact]
+    public void MapMergePullRequest_UnprocessableEntity_MapsToConflict()
+    {
+        var exception = ApiException(HttpStatusCode.UnprocessableEntity, "Branch cannot be merged");
+
+        var mapped = GitLabExceptionMapper.MapMergePullRequest(exception, "MergePullRequest", Repository, 7);
+
+        Assert.IsType<VcsConflictException>(mapped);
+    }
+
+    [Fact]
+    public void ApiException_TruncatesLargeResponseBody()
+    {
+        var exception = ApiException(HttpStatusCode.BadRequest, new string('x', 100_000));
+
+        Assert.Equal(GitLabApiException.MaxResponseBodyLength, exception.ResponseBody.Length);
     }
 
     [Fact]

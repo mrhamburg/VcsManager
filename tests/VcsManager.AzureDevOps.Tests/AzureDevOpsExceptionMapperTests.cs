@@ -1,5 +1,7 @@
 using System.Net;
 using System.Text.Json;
+using Microsoft.VisualStudio.Services.Common;
+using Microsoft.VisualStudio.Services.Security;
 using VcsManager.AzureDevOps.Internal;
 
 namespace VcsManager.AzureDevOps.Tests;
@@ -56,5 +58,68 @@ public sealed class AzureDevOpsExceptionMapperTests
             "ListRepositories");
 
         Assert.IsType<VcsAuthenticationException>(mapped);
+    }
+
+    [Fact]
+    public void MapOperation_WithMethodNotAllowedApiException_ReturnsUnsupportedOperation()
+    {
+        var inner = new AzureDevOpsApiException(HttpStatusCode.MethodNotAllowed, "not allowed");
+
+        var mapped = AzureDevOpsExceptionMapper.MapOperation(inner, "ListRepositories");
+
+        var exception = Assert.IsType<VcsUnsupportedOperationException>(mapped);
+        Assert.Equal("ListRepositories", exception.Operation);
+        Assert.Same(inner, exception.InnerException);
+    }
+
+    [Fact]
+    public void MapOperation_WithMethodNotAllowedSdkException_ReturnsUnsupportedOperation()
+    {
+        var mapped = AzureDevOpsExceptionMapper.MapOperation(
+            AzureDevOpsRepositoryTests.CreateResponseException(HttpStatusCode.MethodNotAllowed, "x"),
+            "ListRepositories");
+
+        Assert.IsType<VcsUnsupportedOperationException>(mapped);
+    }
+
+    [Fact]
+    public void MapOperation_WithForbiddenSdkException_ReturnsAuthorizationException()
+    {
+        var mapped = AzureDevOpsExceptionMapper.MapOperation(
+            AzureDevOpsRepositoryTests.CreateResponseException(HttpStatusCode.Forbidden, "x"),
+            "ListRepositories");
+
+        Assert.IsType<VcsAuthorizationException>(mapped);
+    }
+
+    [Fact]
+    public void MapOperation_WithAccessCheckException_ReturnsAuthorizationException()
+    {
+        var inner = new AccessCheckException("You do not have permission.");
+
+        var mapped = AzureDevOpsExceptionMapper.MapOperation(inner, "ListRepositories");
+
+        var exception = Assert.IsType<VcsAuthorizationException>(mapped);
+        Assert.Same(inner, exception.InnerException);
+    }
+
+    [Fact]
+    public void MapOperation_WithGenericServiceExceptionForMissingPermission_ReturnsAuthorizationException()
+    {
+        var mapped = AzureDevOpsExceptionMapper.MapOperation(
+            new VssServiceException("TF401027: You need the GenericRead permission to perform this action."),
+            "ListRepositories");
+
+        Assert.IsType<VcsAuthorizationException>(mapped);
+    }
+
+    [Fact]
+    public void MapOperation_WithOtherServiceException_ReturnsProviderException()
+    {
+        var mapped = AzureDevOpsExceptionMapper.MapOperation(
+            new VssServiceException("Something else failed."),
+            "ListRepositories");
+
+        Assert.IsType<VcsProviderException>(mapped);
     }
 }

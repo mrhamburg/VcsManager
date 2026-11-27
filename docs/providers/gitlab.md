@@ -78,11 +78,22 @@ the factory, then supply the selection and settings through `FromEnvironment`,
 | `token` | Yes | — | Personal access token. |
 | `base.url` | No | `https://gitlab.com` | GitLab base URL. |
 | `default.namespace` | No | `null` | Namespace used when a request does not specify an owner. |
+| `request.timeout` | No | `00:01:40` | Timeout for one GitLab HTTP request. Use the `hh:mm:ss` time span format. The value must be positive. |
+
+`GitLabOptions.RequestTimeout` bounds one GitLab HTTP request and defaults to 100
+seconds. A request that exceeds it fails with a transient `VcsProviderException`.
+The provider reuses one `HttpClient` and recycles pooled connections every two
+minutes, so create one provider and keep it for the lifetime of the application.
 
 ## Self-managed GitLab
 
 Set `BaseUrl` to the server URL. Do not include `/api/v4`; the provider adds the
-`/api/v4` path.
+`/api/v4` path. The URL must not contain user information, a query string, or a
+fragment; the provider rejects such a value with an `ArgumentException`.
+
+> **Warning:** Self-managed instances sometimes run over plain `http://`, and the
+> provider allows it. Plain HTTP sends the personal access token in cleartext on
+> every request. Use `https://` unless the network path is trusted.
 
 ```csharp
 var provider = new VcsProviderBuilder()
@@ -130,7 +141,10 @@ GitLab projects use `{owner}/{project}/{name}`. The mapping is:
 
 Create operations resolve `{owner}/{project}` to a namespace and create the
 project below it. Nested namespace separators are URL-encoded as `%2F` when the
-provider calls the project API.
+provider calls the project API. A namespace used for create or list
+(`Owner`, `Project`, or `DefaultNamespace`) cannot contain empty, `.` or `..`
+path segments; the provider rejects it with an `ArgumentException` before it
+sends a request.
 
 ## List projects
 
@@ -166,9 +180,12 @@ accept a namespace, an optional subgroup, and a project path.
 `RepositoryExistsAsync` returns `false` for a missing project and maps other
 failures normally.
 
-GitLab can redirect a project path after a rename or a delete. The provider
-follows redirects only when they stay on the configured GitLab host. A project
-that GitLab marks for deletion is reported as missing.
+GitLab can redirect a project path after a rename or a transfer. The provider
+follows up to three redirects on every read (`GET`) request, including list
+calls, but only when they stay on the configured GitLab host. Writes (`POST`,
+`PUT`, `DELETE`) never follow redirects. A project that GitLab marks for deletion
+(`marked_for_deletion_on`, or the deprecated `marked_for_deletion_at`) is
+reported as missing.
 
 > **Warning:** `DeleteRepositoryAsync` permanently deletes the project and its
 > repository, issues, merge requests, and settings. The operation cannot be
@@ -192,10 +209,14 @@ starts with `Draft:` or `WIP:` is not changed.
 
 | Filter | GitLab behavior |
 | --- | --- |
-| `State` | Sent as `opened`, `closed`, `merged`, or `all`; draft and open merge requests are separated on the returned page. |
+| `State` | Sent as `opened`, `closed`, `merged`, or `all`. Draft and open are both `opened`; the provider also sends `wip=yes` for draft and `wip=no` for open so the server separates them. |
 | `Author` | Sent as `author_username`. |
 | `SourceBranch` | Sent as `source_branch`. |
 | `TargetBranch` | Sent as `target_branch`. |
+
+All list filters are applied by GitLab, so a page is not emptied by client-side
+filtering. The provider still re-checks the returned items, which only matters
+for a self-managed GitLab that ignores a parameter.
 
 `PullRequestState.Draft` is set from the GitLab `draft` or `work_in_progress`
 flag, or from a `Draft:`/`WIP:` title. `PullRequestState.Merged` uses the
@@ -224,6 +245,13 @@ message also becomes the squash commit message.
 
 A failed merge returns `VcsConflictException` for HTTP 405, 406, 409, and 422. A
 missing merge request returns `PullRequestNotFoundException`.
+
+Outside merges, a `422` response maps to `VcsConflictException` only when the
+body says the resource "already exists" or "has already been taken". Other `422`
+validation failures, such as a missing source branch on create, map to
+`VcsProviderException` because they are not state conflicts (ADR 0010). The
+provider keeps only the first 2 KB of an error body and never copies it into
+exception messages.
 
 `ClosePullRequestAsync` never merges. It reads the merge request first and skips
 the write when the merge request is already closed or merged, so close is

@@ -7,7 +7,10 @@ inputs:
     required: false
     default: '11.0.x'
   config:
-    description: YAML config content for the provider
+    description: >-
+      YAML config template for the provider. Reference secrets and other
+      variable values as ${NAME} and pass them through the env of the calling
+      step. Values containing quotes, backslashes, or line breaks are rejected.
     required: true
   project-path:
     description: Path to the integration test project
@@ -27,7 +30,7 @@ runs:
     uses: actions/cache@v6
     with:
       path: ~/.nuget/packages
-      key: nuget-${{ runner.os }}-${{ hashFiles('**/*.csproj', '**/Directory.Build.props', 'global.json') }}
+      key: nuget-${{ runner.os }}-${{ hashFiles('**/*.csproj', '**/Directory.Build.props', '**/Directory.Packages.props', 'global.json') }}
       restore-keys: |
         nuget-${{ runner.os }}-
 
@@ -42,8 +45,26 @@ runs:
   - name: Write provider config
     shell: bash
     env:
-      CONFIG_CONTENT: ${{ inputs.config }}
-    run: printf '%s\n' "$CONFIG_CONTENT" > ./integration-publish/config.yaml
+      CONFIG_TEMPLATE: ${{ inputs.config }}
+    run: |
+      set -euo pipefail
+      shopt -u patsub_replacement 2>/dev/null || true
+
+      config="$CONFIG_TEMPLATE"
+      names="$(grep -oE '\$\{[A-Za-z_][A-Za-z0-9_]*\}' <<< "$CONFIG_TEMPLATE" | tr -d '${}' | sort -u || true)"
+
+      for name in $names; do
+        value="${!name-}"
+        case "$value" in
+          *'"'* | *'\'* | *$'\n'* | *$'\r'*)
+            echo "Config value $name contains a character that is not allowed." >&2
+            exit 1
+            ;;
+        esac
+        config="${config//"\${$name}"/"$value"}"
+      done
+
+      printf '%s\n' "$config" > ./integration-publish/config.yaml
 
   - name: Run integration tests
     shell: bash

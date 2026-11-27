@@ -49,9 +49,14 @@ internal sealed class GitLabApiClient : IGitLabApiClient
 
     // Redirects are not followed: .NET forwards custom headers such as PRIVATE-TOKEN
     // to the redirect target, which could be another host.
-    internal static HttpClientHandler CreateHandler()
+    // PooledConnectionLifetime lets a long-lived provider pick up DNS changes.
+    internal static SocketsHttpHandler CreateHandler()
     {
-        return new HttpClientHandler { AllowAutoRedirect = false };
+        return new SocketsHttpHandler
+        {
+            AllowAutoRedirect = false,
+            PooledConnectionLifetime = TimeSpan.FromMinutes(2),
+        };
     }
 
     public async Task<GitLabProject> CreateProjectAsync(
@@ -59,7 +64,7 @@ internal sealed class GitLabApiClient : IGitLabApiClient
         CreateRepositoryRequest request,
         CancellationToken cancellationToken)
     {
-        var namespaceId = await ResolveNamespaceIdAsync(@namespace, cancellationToken);
+        var namespaceId = await ResolveNamespaceIdAsync(@namespace, cancellationToken).ConfigureAwait(false);
         var body = new GitLabCreateProjectRequest
         {
             Name = request.Name,
@@ -75,7 +80,7 @@ internal sealed class GitLabApiClient : IGitLabApiClient
             HttpMethod.Post,
             "projects",
             body,
-            cancellationToken);
+            cancellationToken).ConfigureAwait(false);
 
         return MapProject(response);
     }
@@ -85,7 +90,7 @@ internal sealed class GitLabApiClient : IGitLabApiClient
         SeedRepositoryRequest request,
         CancellationToken cancellationToken)
     {
-        var project = await GetProjectAsync(projectPath, cancellationToken);
+        var project = await GetProjectAsync(projectPath, cancellationToken).ConfigureAwait(false);
         if (!project.IsEmpty)
         {
             throw new VcsConflictException(
@@ -112,7 +117,7 @@ internal sealed class GitLabApiClient : IGitLabApiClient
             HttpMethod.Post,
             $"projects/{encodedProject}/repository/commits",
             body,
-            cancellationToken);
+            cancellationToken).ConfigureAwait(false);
 
         if (!string.Equals(project.DefaultBranch, request.Branch, StringComparison.Ordinal))
         {
@@ -120,7 +125,7 @@ internal sealed class GitLabApiClient : IGitLabApiClient
                 HttpMethod.Put,
                 $"projects/{encodedProject}",
                 new GitLabUpdateProjectRequest { DefaultBranch = request.Branch },
-                cancellationToken);
+                cancellationToken).ConfigureAwait(false);
         }
     }
 
@@ -128,10 +133,9 @@ internal sealed class GitLabApiClient : IGitLabApiClient
         string projectPath,
         CancellationToken cancellationToken)
     {
-        var response = await SendAsync<GitLabProjectResponse>(
-            HttpMethod.Get,
+        var response = await GetAsync<GitLabProjectResponse>(
             $"projects/{GitLabProjectPath.Encode(projectPath)}",
-            cancellationToken);
+            cancellationToken).ConfigureAwait(false);
 
         return MapProject(response);
     }
@@ -142,7 +146,7 @@ internal sealed class GitLabApiClient : IGitLabApiClient
     {
         await SendDeleteAsync(
             $"projects/{GitLabProjectPath.Encode(projectPath)}",
-            cancellationToken);
+            cancellationToken).ConfigureAwait(false);
     }
 
     public async Task<GitLabPage<GitLabProject>> ListProjectsAsync(
@@ -181,7 +185,7 @@ internal sealed class GitLabApiClient : IGitLabApiClient
 
         var page = await SendPageAsync<GitLabProjectResponse>(
             ProviderHttp.AddQuery(path, parameters),
-            cancellationToken);
+            cancellationToken).ConfigureAwait(false);
 
         return new GitLabPage<GitLabProject>(
             page.Items.Select(MapProject).ToArray(),
@@ -206,7 +210,7 @@ internal sealed class GitLabApiClient : IGitLabApiClient
             HttpMethod.Post,
             $"projects/{GitLabProjectPath.Encode(projectPath)}/merge_requests",
             body,
-            cancellationToken);
+            cancellationToken).ConfigureAwait(false);
 
         return MapMergeRequest(response);
     }
@@ -216,10 +220,9 @@ internal sealed class GitLabApiClient : IGitLabApiClient
         int iid,
         CancellationToken cancellationToken)
     {
-        var response = await SendAsync<GitLabMergeRequestResponse>(
-            HttpMethod.Get,
+        var response = await GetAsync<GitLabMergeRequestResponse>(
             $"projects/{GitLabProjectPath.Encode(projectPath)}/merge_requests/{iid}",
-            cancellationToken);
+            cancellationToken).ConfigureAwait(false);
 
         return MapMergeRequest(response);
     }
@@ -232,6 +235,13 @@ internal sealed class GitLabApiClient : IGitLabApiClient
     {
         var parameters = CreatePaginationParameters(pagination);
         parameters["state"] = MapStateParameter(query.State);
+
+        // Filter drafts server-side so a page is not emptied by client-side filtering.
+        // GitLab matches the draft/WIP title prefix with the wip parameter.
+        if (query.State is PullRequestState.Draft or PullRequestState.Open)
+        {
+            parameters["wip"] = query.State == PullRequestState.Draft ? "yes" : "no";
+        }
 
         if (!string.IsNullOrWhiteSpace(query.Author))
         {
@@ -252,7 +262,7 @@ internal sealed class GitLabApiClient : IGitLabApiClient
             $"projects/{GitLabProjectPath.Encode(projectPath)}/merge_requests",
             parameters);
 
-        var page = await SendPageAsync<GitLabMergeRequestResponse>(path, cancellationToken);
+        var page = await SendPageAsync<GitLabMergeRequestResponse>(path, cancellationToken).ConfigureAwait(false);
 
         return new GitLabPage<GitLabMergeRequest>(
             page.Items.Select(MapMergeRequest).ToArray(),
@@ -279,7 +289,7 @@ internal sealed class GitLabApiClient : IGitLabApiClient
             HttpMethod.Put,
             $"projects/{GitLabProjectPath.Encode(projectPath)}/merge_requests/{iid}/merge",
             body,
-            cancellationToken);
+            cancellationToken).ConfigureAwait(false);
 
         return MapMergeRequest(response);
     }
@@ -295,7 +305,7 @@ internal sealed class GitLabApiClient : IGitLabApiClient
             HttpMethod.Put,
             $"projects/{GitLabProjectPath.Encode(projectPath)}/merge_requests/{iid}",
             body,
-            cancellationToken);
+            cancellationToken).ConfigureAwait(false);
 
         return MapMergeRequest(response);
     }
@@ -323,6 +333,7 @@ internal sealed class GitLabApiClient : IGitLabApiClient
     private static void ConfigureClient(HttpClient client, GitLabOptions options)
     {
         client.BaseAddress = options.CreateApiBaseAddress();
+        client.Timeout = options.RequestTimeout;
         client.DefaultRequestHeaders.Remove("PRIVATE-TOKEN");
         client.DefaultRequestHeaders.TryAddWithoutValidation("PRIVATE-TOKEN", options.Token);
         client.DefaultRequestHeaders.UserAgent.Clear();
@@ -344,10 +355,9 @@ internal sealed class GitLabApiClient : IGitLabApiClient
             return id;
         }
 
-        var response = await SendAsync<GitLabNamespaceResponse>(
-            HttpMethod.Get,
+        var response = await GetAsync<GitLabNamespaceResponse>(
             $"namespaces/{Uri.EscapeDataString(value)}",
-            cancellationToken);
+            cancellationToken).ConfigureAwait(false);
 
         if (response.Id <= 0)
         {
@@ -358,22 +368,24 @@ internal sealed class GitLabApiClient : IGitLabApiClient
         return response.Id;
     }
 
-    private async Task<T> SendAsync<T>(
-        HttpMethod method,
+    // Only GET requests follow redirects (GitLab answers 301 for renamed or transferred
+    // projects). Writes stay strict so a redirect never replays a request body.
+    private async Task<T> GetAsync<T>(
         string path,
+        Func<HttpResponseMessage, Task<T>> read,
         CancellationToken cancellationToken)
     {
         var currentPath = path;
 
         for (var redirect = 0; ; redirect++)
         {
-            using var request = new HttpRequestMessage(method, currentPath);
-            using var response = await _client.SendAsync(request, cancellationToken);
+            using var request = new HttpRequestMessage(HttpMethod.Get, currentPath);
+            using var response = await _client.SendAsync(request, cancellationToken).ConfigureAwait(false);
 
             if (!TryGetSameOriginRedirect(response, out var location))
             {
-                await EnsureSuccessAsync(response, cancellationToken);
-                return await ReadAsync<T>(response, cancellationToken);
+                await EnsureSuccessAsync(response, cancellationToken).ConfigureAwait(false);
+                return await read(response).ConfigureAwait(false);
             }
 
             if (redirect >= MaxRedirects)
@@ -432,9 +444,9 @@ internal sealed class GitLabApiClient : IGitLabApiClient
         {
             Content = JsonContent.Create(body, GetTypeInfo<TRequest>()),
         };
-        using var response = await _client.SendAsync(request, cancellationToken);
-        await EnsureSuccessAsync(response, cancellationToken);
-        return await ReadAsync<TResponse>(response, cancellationToken);
+        using var response = await _client.SendAsync(request, cancellationToken).ConfigureAwait(false);
+        await EnsureSuccessAsync(response, cancellationToken).ConfigureAwait(false);
+        return await ReadAsync<TResponse>(response, cancellationToken).ConfigureAwait(false);
     }
 
     private async Task SendContentAsync<TRequest>(
@@ -447,37 +459,43 @@ internal sealed class GitLabApiClient : IGitLabApiClient
         {
             Content = JsonContent.Create(body, GetTypeInfo<TRequest>()),
         };
-        using var response = await _client.SendAsync(request, cancellationToken);
-        await EnsureSuccessAsync(response, cancellationToken);
+        using var response = await _client.SendAsync(request, cancellationToken).ConfigureAwait(false);
+        await EnsureSuccessAsync(response, cancellationToken).ConfigureAwait(false);
     }
 
-    private async Task<GitLabPage<T>> SendPageAsync<T>(
+    private Task<T> GetAsync<T>(string path, CancellationToken cancellationToken)
+    {
+        return GetAsync(
+            path,
+            response => ReadAsync<T>(response, cancellationToken),
+            cancellationToken);
+    }
+
+    private Task<GitLabPage<T>> SendPageAsync<T>(
         string path,
         CancellationToken cancellationToken)
     {
-        using var request = new HttpRequestMessage(HttpMethod.Get, path);
-        using var response = await _client.SendAsync(request, cancellationToken);
-        await EnsureSuccessAsync(response, cancellationToken);
-
-        var items = await ReadAsync<List<T>>(response, cancellationToken);
-        return new GitLabPage<T>(
-            items,
-            HasNextPage(response),
-            TotalCount(response));
+        return GetAsync(
+            path,
+            async response => new GitLabPage<T>(
+                await ReadAsync<List<T>>(response, cancellationToken).ConfigureAwait(false),
+                HasNextPage(response),
+                TotalCount(response)),
+            cancellationToken);
     }
 
     private async Task SendDeleteAsync(string path, CancellationToken cancellationToken)
     {
         using var request = new HttpRequestMessage(HttpMethod.Delete, path);
-        using var response = await _client.SendAsync(request, cancellationToken);
-        await EnsureSuccessAsync(response, cancellationToken);
+        using var response = await _client.SendAsync(request, cancellationToken).ConfigureAwait(false);
+        await EnsureSuccessAsync(response, cancellationToken).ConfigureAwait(false);
     }
 
     private static async Task<T> ReadAsync<T>(
         HttpResponseMessage response,
         CancellationToken cancellationToken)
     {
-        var result = await response.Content.ReadFromJsonAsync(GetTypeInfo<T>(), cancellationToken);
+        var result = await response.Content.ReadFromJsonAsync(GetTypeInfo<T>(), cancellationToken).ConfigureAwait(false);
 
         return result ?? throw new VcsProviderException(
             "GitLab returned an empty response body.");
@@ -492,7 +510,7 @@ internal sealed class GitLabApiClient : IGitLabApiClient
             return;
         }
 
-        var body = await response.Content.ReadAsStringAsync(cancellationToken);
+        var body = await response.Content.ReadAsStringAsync(cancellationToken).ConfigureAwait(false);
         throw new GitLabApiException(response.StatusCode, body, ProviderHttp.GetRetryAfter(response));
     }
 
@@ -588,7 +606,7 @@ internal sealed class GitLabApiClient : IGitLabApiClient
             Description = response.Description,
             IsArchived = response.Archived,
             IsEmpty = response.EmptyRepo,
-            IsDeleted = !string.IsNullOrWhiteSpace(response.MarkedForDeletionAt),
+            IsDeleted = !string.IsNullOrWhiteSpace(response.MarkedForDeletionOn ?? response.MarkedForDeletionAt),
             CreatedAt = response.CreatedAt,
             UpdatedAt = response.UpdatedAt,
             Owner = owner,

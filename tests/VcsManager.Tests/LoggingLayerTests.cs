@@ -126,7 +126,7 @@ public class LoggingLayerTests
     }
 
     [Fact]
-    public async Task ThrowingSuccessLogger_DoesNotLogFailureForSucceededOperation()
+    public async Task ThrowingSuccessLogger_DoesNotFailSucceededOperation()
     {
         var logger = new RecordingLogger { ThrowOnSuccess = true };
         var inner = Substitute.For<IVcsProvider>();
@@ -138,11 +138,31 @@ public class LoggingLayerTests
             Logger = logger,
         }).Wrap(inner);
 
-        await Assert.ThrowsAsync<InvalidOperationException>(
-            () => provider.RepositoryExistsAsync(new RepositoryRef { Name = "core" }));
+        var result = await provider.RepositoryExistsAsync(new RepositoryRef { Name = "core" });
 
+        Assert.True(result);
         Assert.Empty(logger.FailureTypes);
         Assert.DoesNotContain(logger.Events, e => e.StartsWith("failure:", StringComparison.Ordinal));
+    }
+
+    [Fact]
+    public async Task ThrowingFailureLogger_DoesNotMaskOriginalException()
+    {
+        var logger = new RecordingLogger { ThrowOnFailure = true };
+        var original = new VcsProviderException("boom");
+        var inner = Substitute.For<IVcsProvider>();
+        inner.RepositoryExistsAsync(Arg.Any<RepositoryRef>(), Arg.Any<CancellationToken>())
+            .Returns(_ => Task.FromException<bool>(original));
+        var provider = new LoggingLayer(new LoggingLayerOptions
+        {
+            ProviderName = "github",
+            Logger = logger,
+        }).Wrap(inner);
+
+        var thrown = await Assert.ThrowsAsync<VcsProviderException>(
+            () => provider.RepositoryExistsAsync(new RepositoryRef { Name = "core" }));
+
+        Assert.Same(original, thrown);
     }
 
     [Fact]
@@ -168,6 +188,8 @@ public class LoggingLayerTests
 
         public bool ThrowOnSuccess { get; init; }
 
+        public bool ThrowOnFailure { get; init; }
+
         public void LogStart(VcsProviderLogContext context)
         {
             Events.Add(Format(context));
@@ -189,6 +211,10 @@ public class LoggingLayerTests
         {
             Events.Add(Format(context));
             FailureTypes.Add(exceptionType);
+            if (ThrowOnFailure)
+            {
+                throw new InvalidOperationException("logger failed");
+            }
         }
 
         private static string Format(VcsProviderLogContext context)

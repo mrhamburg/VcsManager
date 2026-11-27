@@ -91,6 +91,45 @@ public class OtelLayerTests
     }
 
     [Fact]
+    public async Task Metrics_EmitOnlyLowCardinalityTags()
+    {
+        var meterName = $"VcsManager.Tests.{Guid.NewGuid():N}";
+        var tagKeys = new List<string>();
+
+        using var listener = new MeterListener();
+        listener.InstrumentPublished = (instrument, meterListener) =>
+        {
+            if (instrument.Meter.Name == meterName)
+            {
+                meterListener.EnableMeasurementEvents(instrument);
+            }
+        };
+        listener.SetMeasurementEventCallback<long>((_, _, tags, _) =>
+            tagKeys.Add(string.Join(",", tags.ToArray().Select(tag => tag.Key).Order())));
+        listener.SetMeasurementEventCallback<double>((_, _, tags, _) =>
+            tagKeys.Add(string.Join(",", tags.ToArray().Select(tag => tag.Key).Order())));
+        listener.Start();
+
+        var inner = Substitute.For<IVcsProvider>();
+        inner.GetPullRequestAsync(Arg.Any<RepositoryRef>(), Arg.Any<int>(), Arg.Any<CancellationToken>())
+            .Returns(_ => Task.FromException<PullRequest>(new VcsProviderException("failure")));
+        var provider = new OtelMetricsLayer(new OtelMetricsLayerOptions
+        {
+            MeterName = meterName,
+            ProviderName = "github",
+        }).Wrap(inner);
+
+        await Assert.ThrowsAsync<VcsProviderException>(
+            () => provider.GetPullRequestAsync(new RepositoryRef { Owner = "acme", Name = "core" }, 7));
+
+        Assert.NotEmpty(tagKeys);
+        Assert.Contains("operation,provider", tagKeys);
+        Assert.Contains("operation,outcome,provider", tagKeys);
+        Assert.All(tagKeys, keys => Assert.DoesNotContain("repository", keys));
+        Assert.All(tagKeys, keys => Assert.DoesNotContain("pull_request", keys));
+    }
+
+    [Fact]
     public async Task Trace_UsesConfiguredSourceAndMarksFailures()
     {
         var sourceName = $"VcsManager.Tests.{Guid.NewGuid():N}";

@@ -9,7 +9,10 @@ public sealed class GiteaOptions
 {
     /// <summary>
     /// Gets or sets the Gitea base URL, for example
-    /// <c>https://gitea.example.com</c>. The URL must include the scheme.
+    /// <c>https://gitea.example.com</c>. The URL must include the scheme and must
+    /// not contain user information, a query string, or a fragment. HTTP is
+    /// accepted for self-hosted instances, but it sends the access token in
+    /// cleartext, so HTTPS is recommended.
     /// </summary>
     public string? BaseUrl { get; set; }
 
@@ -38,6 +41,13 @@ public sealed class GiteaOptions
         {
             throw new ArgumentException(
                 "The Gitea base URL must be an absolute HTTP or HTTPS URL.",
+                nameof(BaseUrl));
+        }
+
+        if (uri.UserInfo.Length > 0 || uri.Query.Length > 0 || uri.Fragment.Length > 0)
+        {
+            throw new ArgumentException(
+                "The Gitea base URL must not contain user information, a query string, or a fragment.",
                 nameof(BaseUrl));
         }
 

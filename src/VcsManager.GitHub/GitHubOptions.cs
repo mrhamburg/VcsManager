@@ -62,6 +62,16 @@ public sealed class GitHubOptions
                 nameof(BaseUrl));
         }
 
+        if (uri.UserInfo.Length > 0 ||
+            uri.Query.Length > 0 ||
+            uri.Fragment.Length > 0 ||
+            BaseUrl.AsSpan().IndexOfAny('?', '#') >= 0)
+        {
+            throw new ArgumentException(
+                "The GitHub base URL must not contain user information, a query string, or a fragment.",
+                nameof(BaseUrl));
+        }
+
         if (RequestTimeout <= TimeSpan.Zero)
         {
             throw new ArgumentException(

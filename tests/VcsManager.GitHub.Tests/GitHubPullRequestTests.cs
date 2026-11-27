@@ -92,7 +92,7 @@ public sealed class GitHubPullRequestTests
     }
 
     [Fact]
-    public async Task CreatePullRequest_WithInvalidBranch_ThrowsVcsConflictException()
+    public async Task CreatePullRequest_WithInvalidBranch_ThrowsNonConflictProviderException()
     {
         var (provider, client) = CreateProvider();
 
@@ -103,6 +103,26 @@ public sealed class GitHubPullRequestTests
                 Arg.Any<CancellationToken>())
             .Returns<Task<GitHubPullRequest>>(_ => throw new ApiException(
                 "Validation Failed",
+                HttpStatusCode.UnprocessableEntity));
+
+        // A 422 validation failure is not a state conflict (ADR 0010).
+        var exception = await Assert.ThrowsAsync<VcsProviderException>(
+            () => provider.CreatePullRequestAsync(Repository(), CreatePullRequestRequest()));
+        Assert.IsNotType<VcsConflictException>(exception);
+    }
+
+    [Fact]
+    public async Task CreatePullRequest_WhenOneAlreadyExists_ThrowsVcsConflictException()
+    {
+        var (provider, client) = CreateProvider();
+
+        client.CreatePullRequestAsync(
+                "test-owner",
+                "test-repo",
+                Arg.Any<CreatePullRequestRequest>(),
+                Arg.Any<CancellationToken>())
+            .Returns<Task<GitHubPullRequest>>(_ => throw new ApiException(
+                "A pull request already exists for test-owner:feature.",
                 HttpStatusCode.UnprocessableEntity));
 
         await Assert.ThrowsAsync<VcsConflictException>(
@@ -334,6 +354,89 @@ public sealed class GitHubPullRequestTests
 
         await Assert.ThrowsAsync<PullRequestNotFoundException>(
             () => provider.MergePullRequestAsync(Repository(), 7));
+    }
+
+    [Theory]
+    [InlineData(HttpStatusCode.NotFound, "Not Found")]
+    [InlineData(HttpStatusCode.UnprocessableEntity, "Reference does not exist")]
+    public async Task MergePullRequest_WhenHeadBranchAlreadyDeleted_Succeeds(
+        HttpStatusCode status,
+        string message)
+    {
+        var client = new FakeGitHubApiClient { DeleteBranchFailure = new ApiException(message, status) };
+        await using var provider = CreateProvider(client);
+        var repository = Repository();
+        await provider.CreateRepositoryAsync(CreateRepositoryRequest());
+        var pullRequest = await provider.CreatePullRequestAsync(repository, CreatePullRequestRequest());
+
+        var merged = await provider.MergePullRequestAsync(
+            repository,
+            pullRequest.Number,
+            new MergePullRequestRequest { DeleteSourceBranch = true });
+
+        Assert.Equal(PullRequestState.Merged, merged.State);
+    }
+
+    [Theory]
+    [InlineData(HttpStatusCode.Forbidden, typeof(VcsAuthorizationException))]
+    [InlineData(HttpStatusCode.UnprocessableEntity, typeof(VcsProviderException))]
+    [InlineData(HttpStatusCode.InternalServerError, typeof(VcsProviderException))]
+    public async Task MergePullRequest_OtherBranchDeletionFailures_AreSurfaced(
+        HttpStatusCode status,
+        Type expectedType)
+    {
+        var client = new FakeGitHubApiClient
+        {
+            DeleteBranchFailure = new ApiException("Branch cannot be deleted", status),
+        };
+        await using var provider = CreateProvider(client);
+        var repository = Repository();
+        await provider.CreateRepositoryAsync(CreateRepositoryRequest());
+        var pullRequest = await provider.CreatePullRequestAsync(repository, CreatePullRequestRequest());
+
+        var exception = await Assert.ThrowsAnyAsync<VcsProviderException>(
+            () => provider.MergePullRequestAsync(
+                repository,
+                pullRequest.Number,
+                new MergePullRequestRequest { DeleteSourceBranch = true }));
+
+        Assert.IsType(expectedType, exception);
+    }
+
+    [Fact]
+    public async Task MergePullRequest_WhenCallerCancels_ThrowsOperationCanceledException()
+    {
+        var (provider, client) = CreateProvider();
+        using var cancellation = new CancellationTokenSource();
+        await cancellation.CancelAsync();
+
+        client.MergePullRequestAsync(
+                "test-owner",
+                "test-repo",
+                Arg.Any<int>(),
+                Arg.Any<MergePullRequestRequest>(),
+                Arg.Any<CancellationToken>())
+            .Returns<Task<GitHubPullRequest>>(_ => throw new OperationCanceledException(cancellation.Token));
+
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(
+            () => provider.MergePullRequestAsync(Repository(), 7, cancellationToken: cancellation.Token));
+    }
+
+    [Fact]
+    public async Task ClosePullRequest_WhenRequestTimesOut_ThrowsTransientProviderException()
+    {
+        var (provider, client) = CreateProvider();
+
+        client.GetPullRequestAsync(
+                "test-owner",
+                "test-repo",
+                Arg.Any<int>(),
+                Arg.Any<CancellationToken>())
+            .Returns<Task<GitHubPullRequest>>(_ => throw new TaskCanceledException("timeout"));
+
+        var exception = await Assert.ThrowsAsync<VcsProviderException>(
+            () => provider.ClosePullRequestAsync(Repository(), 7));
+        Assert.True(exception.IsTransient);
     }
 
     [Fact]

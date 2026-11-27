@@ -41,6 +41,11 @@ public sealed class GitLabProviderFactory : IVcsProviderFactory
             options.DefaultNamespace = defaultNamespace;
         }
 
+        if (ProviderConfiguration.TryGetValue(configuration, "request.timeout", out var requestTimeout))
+        {
+            options.RequestTimeout = ProviderConfiguration.ParseTimeSpan(requestTimeout, "request.timeout");
+        }
+
         return options;
     }
 

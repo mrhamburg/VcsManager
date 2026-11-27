@@ -1,6 +1,7 @@
 using System.Globalization;
 using System.Net;
 using System.Net.Http.Json;
+using System.Text;
 using System.Text.Json.Serialization.Metadata;
 using VcsManager.Internal;
 
@@ -9,12 +10,13 @@ namespace VcsManager.Gitea.Internal;
 internal sealed class GiteaApiClient : IGiteaApiClient
 {
     private const string ProductName = "VcsManager";
+    private const int MaxErrorBodyLength = 4096;
 
     private readonly HttpClient _client;
     private readonly bool _disposeClient;
 
     public GiteaApiClient(GiteaOptions options)
-        : this(options, new HttpClientHandler(), disposeHandler: true)
+        : this(options, CreateHandler(), disposeHandler: true)
     {
     }
 
@@ -51,7 +53,6 @@ internal sealed class GiteaApiClient : IGiteaApiClient
         CreateRepositoryRequest request,
         CancellationToken cancellationToken)
     {
-        var ownerInfo = await ResolveOwnerAsync(owner, cancellationToken);
         var body = new GiteaCreateRepositoryRequest
         {
             Name = request.Name,
@@ -61,36 +62,23 @@ internal sealed class GiteaApiClient : IGiteaApiClient
             DefaultBranch = request.DefaultBranch,
         };
 
-        string path;
-        if (ownerInfo.IsOrganization)
-        {
-            path = $"orgs/{Encode(owner)}/repos";
-        }
-        else
-        {
-            var currentUser = await SendAsync<GiteaUserResponse>(
-                HttpMethod.Get,
-                "user",
-                cancellationToken);
+        // Repositories are created under the token user or under an organization.
+        // When the owner is not the token user, Gitea reports an unknown or
+        // inaccessible organization itself.
+        var currentUser = await SendAsync<GiteaUserResponse>(
+            HttpMethod.Get,
+            "user",
+            cancellationToken).ConfigureAwait(false);
 
-            if (currentUser.Id != ownerInfo.Id)
-            {
-                throw new VcsUnsupportedOperationException(
-                    VcsProviderNames.Gitea,
-                    "CreateRepository",
-                    new InvalidOperationException(
-                        $"Gitea cannot create a repository for user '{owner}' with the current token. " +
-                        "The token user must own the repository."));
-            }
-
-            path = "user/repos";
-        }
+        var path = string.Equals(currentUser.Login, owner.Trim(), StringComparison.OrdinalIgnoreCase)
+            ? "user/repos"
+            : $"orgs/{Encode(owner)}/repos";
 
         var response = await SendAsync<GiteaCreateRepositoryRequest, GiteaRepositoryResponse>(
             HttpMethod.Post,
             path,
             body,
-            cancellationToken);
+            cancellationToken).ConfigureAwait(false);
 
         return GiteaMapper.FromRepositoryResponse(response);
     }
@@ -101,7 +89,7 @@ internal sealed class GiteaApiClient : IGiteaApiClient
         SeedRepositoryRequest request,
         CancellationToken cancellationToken)
     {
-        var repository = await GetRepositoryAsync(owner, name, cancellationToken);
+        var repository = await GetRepositoryAsync(owner, name, cancellationToken).ConfigureAwait(false);
         if (!repository.IsEmpty)
         {
             throw new VcsConflictException(
@@ -126,7 +114,7 @@ internal sealed class GiteaApiClient : IGiteaApiClient
             HttpMethod.Post,
             $"{RepositoryPath(owner, name)}/contents",
             body,
-            cancellationToken);
+            cancellationToken).ConfigureAwait(false);
     }
 
     public async Task<GiteaRepository> GetRepositoryAsync(
@@ -137,7 +125,7 @@ internal sealed class GiteaApiClient : IGiteaApiClient
         var response = await SendAsync<GiteaRepositoryResponse>(
             HttpMethod.Get,
             RepositoryPath(owner, name),
-            cancellationToken);
+            cancellationToken).ConfigureAwait(false);
 
         return GiteaMapper.FromRepositoryResponse(response);
     }
@@ -147,7 +135,7 @@ internal sealed class GiteaApiClient : IGiteaApiClient
         string name,
         CancellationToken cancellationToken)
     {
-        await SendDeleteAsync(RepositoryPath(owner, name), cancellationToken);
+        await SendDeleteAsync(RepositoryPath(owner, name), cancellationToken).ConfigureAwait(false);
     }
 
     public async Task<GiteaPage<GiteaRepository>> ListRepositoriesAsync(
@@ -156,52 +144,27 @@ internal sealed class GiteaApiClient : IGiteaApiClient
         PaginationOptions pagination,
         CancellationToken cancellationToken)
     {
+        // Organizations and users are both listed through repository search, which
+        // filters by name, archive state, and visibility on the server.
+        // exclusive=true keeps repositories of other owners out of the result.
         var parameters = CreatePaginationParameters(pagination);
-        string path;
-        var search = true;
+        ApplySearchFilters(parameters, query);
 
-        if (string.IsNullOrWhiteSpace(owner))
+        if (!string.IsNullOrWhiteSpace(owner))
         {
-            path = "repos/search";
-            ApplySearchFilters(parameters, query);
-        }
-        else
-        {
-            var ownerInfo = await ResolveOwnerAsync(owner.Trim(), cancellationToken);
-
-            if (ownerInfo.IsOrganization)
-            {
-                path = $"orgs/{Encode(owner)}/repos";
-                search = false;
-            }
-            else
-            {
-                path = "repos/search";
-                parameters["uid"] = ownerInfo.Id.ToString(CultureInfo.InvariantCulture);
-                ApplySearchFilters(parameters, query);
-            }
+            var ownerInfo = await ResolveOwnerAsync(owner.Trim(), cancellationToken).ConfigureAwait(false);
+            parameters["uid"] = ownerInfo.Id.ToString(CultureInfo.InvariantCulture);
+            parameters["exclusive"] = "true";
         }
 
-        if (search)
-        {
-            var page = await SendSearchPageAsync<GiteaRepositoryResponse>(
-                ProviderHttp.AddQuery(path, parameters),
-                cancellationToken);
-
-            return new GiteaPage<GiteaRepository>(
-                page.Items.Select(GiteaMapper.FromRepositoryResponse).ToArray(),
-                page.HasNextPage,
-                page.TotalCount);
-        }
-
-        var repositories = await SendPageAsync<GiteaRepositoryResponse>(
-            ProviderHttp.AddQuery(path, parameters),
-            cancellationToken);
+        var page = await SendSearchPageAsync<GiteaRepositoryResponse>(
+            ProviderHttp.AddQuery("repos/search", parameters),
+            cancellationToken).ConfigureAwait(false);
 
         return new GiteaPage<GiteaRepository>(
-            repositories.Items.Select(GiteaMapper.FromRepositoryResponse).ToArray(),
-            repositories.HasNextPage,
-            repositories.TotalCount);
+            page.Items.Select(GiteaMapper.FromRepositoryResponse).ToArray(),
+            page.HasNextPage,
+            page.TotalCount);
     }
 
     public async Task<GiteaPullRequest> CreatePullRequestAsync(
@@ -222,7 +185,7 @@ internal sealed class GiteaApiClient : IGiteaApiClient
             HttpMethod.Post,
             PullRequestPath(owner, repositoryName),
             body,
-            cancellationToken);
+            cancellationToken).ConfigureAwait(false);
 
         return GiteaMapper.FromPullRequestResponse(response);
     }
@@ -236,7 +199,7 @@ internal sealed class GiteaApiClient : IGiteaApiClient
         var response = await SendAsync<GiteaPullRequestResponse>(
             HttpMethod.Get,
             PullRequestNumberPath(owner, repositoryName, number),
-            cancellationToken);
+            cancellationToken).ConfigureAwait(false);
 
         return GiteaMapper.FromPullRequestResponse(response);
     }
@@ -263,7 +226,7 @@ internal sealed class GiteaApiClient : IGiteaApiClient
 
         var page = await SendPageAsync<GiteaPullRequestResponse>(
             ProviderHttp.AddQuery(PullRequestPath(owner, repositoryName), parameters),
-            cancellationToken);
+            cancellationToken).ConfigureAwait(false);
 
         return new GiteaPage<GiteaPullRequest>(
             page.Items.Select(GiteaMapper.FromPullRequestResponse).ToArray(),
@@ -290,9 +253,9 @@ internal sealed class GiteaApiClient : IGiteaApiClient
             HttpMethod.Post,
             PullRequestNumberPath(owner, repositoryName, number) + "/merge",
             body,
-            cancellationToken);
+            cancellationToken).ConfigureAwait(false);
 
-        return await GetPullRequestAsync(owner, repositoryName, number, cancellationToken);
+        return await GetPullRequestAsync(owner, repositoryName, number, cancellationToken).ConfigureAwait(false);
     }
 
     public async Task<GiteaPullRequest> ClosePullRequestAsync(
@@ -307,7 +270,7 @@ internal sealed class GiteaApiClient : IGiteaApiClient
             HttpMethod.Patch,
             PullRequestNumberPath(owner, repositoryName, number),
             body,
-            cancellationToken);
+            cancellationToken).ConfigureAwait(false);
 
         return GiteaMapper.FromPullRequestResponse(response);
     }
@@ -320,6 +283,17 @@ internal sealed class GiteaApiClient : IGiteaApiClient
         }
 
         return ValueTask.CompletedTask;
+    }
+
+    private static SocketsHttpHandler CreateHandler()
+    {
+        // Redirects are not followed so the token is never replayed to another
+        // location. The pooled connection lifetime lets DNS changes take effect.
+        return new SocketsHttpHandler
+        {
+            AllowAutoRedirect = false,
+            PooledConnectionLifetime = TimeSpan.FromMinutes(5),
+        };
     }
 
     private static HttpClient CreateClient(
@@ -352,7 +326,7 @@ internal sealed class GiteaApiClient : IGiteaApiClient
             var organization = await SendAsync<GiteaOrganizationResponse>(
                 HttpMethod.Get,
                 $"orgs/{Encode(owner)}",
-                cancellationToken);
+                cancellationToken).ConfigureAwait(false);
 
             return new GiteaOwner(organization.Id, IsOrganization: true);
         }
@@ -363,7 +337,7 @@ internal sealed class GiteaApiClient : IGiteaApiClient
         var user = await SendAsync<GiteaUserResponse>(
             HttpMethod.Get,
             $"users/{Encode(owner)}",
-            cancellationToken);
+            cancellationToken).ConfigureAwait(false);
 
         return new GiteaOwner(user.Id, IsOrganization: false);
     }
@@ -377,9 +351,9 @@ internal sealed class GiteaApiClient : IGiteaApiClient
         using var response = await _client.SendAsync(
             request,
             HttpCompletionOption.ResponseHeadersRead,
-            cancellationToken);
-        await EnsureSuccessAsync(response, cancellationToken);
-        return await ReadAsync<T>(response, cancellationToken);
+            cancellationToken).ConfigureAwait(false);
+        await EnsureSuccessAsync(response, cancellationToken).ConfigureAwait(false);
+        return await ReadAsync<T>(response, cancellationToken).ConfigureAwait(false);
     }
 
     private async Task<TResponse> SendAsync<TRequest, TResponse>(
@@ -395,9 +369,9 @@ internal sealed class GiteaApiClient : IGiteaApiClient
         using var response = await _client.SendAsync(
             request,
             HttpCompletionOption.ResponseHeadersRead,
-            cancellationToken);
-        await EnsureSuccessAsync(response, cancellationToken);
-        return await ReadAsync<TResponse>(response, cancellationToken);
+            cancellationToken).ConfigureAwait(false);
+        await EnsureSuccessAsync(response, cancellationToken).ConfigureAwait(false);
+        return await ReadAsync<TResponse>(response, cancellationToken).ConfigureAwait(false);
     }
 
     private async Task SendContentAsync<TRequest>(
@@ -413,8 +387,8 @@ internal sealed class GiteaApiClient : IGiteaApiClient
         using var response = await _client.SendAsync(
             request,
             HttpCompletionOption.ResponseHeadersRead,
-            cancellationToken);
-        await EnsureSuccessAsync(response, cancellationToken);
+            cancellationToken).ConfigureAwait(false);
+        await EnsureSuccessAsync(response, cancellationToken).ConfigureAwait(false);
     }
 
     private async Task<GiteaPage<T>> SendPageAsync<T>(
@@ -425,10 +399,10 @@ internal sealed class GiteaApiClient : IGiteaApiClient
         using var response = await _client.SendAsync(
             request,
             HttpCompletionOption.ResponseHeadersRead,
-            cancellationToken);
-        await EnsureSuccessAsync(response, cancellationToken);
+            cancellationToken).ConfigureAwait(false);
+        await EnsureSuccessAsync(response, cancellationToken).ConfigureAwait(false);
 
-        var items = await ReadAsync<List<T>>(response, cancellationToken);
+        var items = await ReadAsync<List<T>>(response, cancellationToken).ConfigureAwait(false);
         return new GiteaPage<T>(
             items,
             HasNextPage(response),
@@ -443,10 +417,10 @@ internal sealed class GiteaApiClient : IGiteaApiClient
         using var response = await _client.SendAsync(
             request,
             HttpCompletionOption.ResponseHeadersRead,
-            cancellationToken);
-        await EnsureSuccessAsync(response, cancellationToken);
+            cancellationToken).ConfigureAwait(false);
+        await EnsureSuccessAsync(response, cancellationToken).ConfigureAwait(false);
 
-        var search = await ReadAsync<GiteaSearchResponse<T>>(response, cancellationToken);
+        var search = await ReadAsync<GiteaSearchResponse<T>>(response, cancellationToken).ConfigureAwait(false);
         return new GiteaPage<T>(
             search.Data,
             HasNextPage(response),
@@ -459,15 +433,26 @@ internal sealed class GiteaApiClient : IGiteaApiClient
         using var response = await _client.SendAsync(
             request,
             HttpCompletionOption.ResponseHeadersRead,
-            cancellationToken);
-        await EnsureSuccessAsync(response, cancellationToken);
+            cancellationToken).ConfigureAwait(false);
+        await EnsureSuccessAsync(response, cancellationToken).ConfigureAwait(false);
     }
 
     private static async Task<T> ReadAsync<T>(
         HttpResponseMessage response,
         CancellationToken cancellationToken)
     {
-        var result = await response.Content.ReadFromJsonAsync(GetTypeInfo<T>(), cancellationToken);
+        var mediaType = response.Content.Headers.ContentType?.MediaType;
+        if (mediaType is not null &&
+            !mediaType.Equals("application/json", StringComparison.OrdinalIgnoreCase) &&
+            !mediaType.EndsWith("+json", StringComparison.OrdinalIgnoreCase))
+        {
+            // A wrong base URL or a proxy sign-in page can answer 2xx with HTML.
+            throw new VcsProviderException(
+                $"Gitea returned a non-JSON response (content type '{mediaType}'). " +
+                "Check that the base URL points to a Gitea server and that no proxy intercepts requests.");
+        }
+
+        var result = await response.Content.ReadFromJsonAsync(GetTypeInfo<T>(), cancellationToken).ConfigureAwait(false);
 
         return result ?? throw new VcsProviderException(
             "Gitea returned an empty response body.");
@@ -482,8 +467,19 @@ internal sealed class GiteaApiClient : IGiteaApiClient
             return;
         }
 
-        var body = await response.Content.ReadAsStringAsync(cancellationToken);
+        var body = await ReadErrorBodyAsync(response, cancellationToken).ConfigureAwait(false);
         throw new GiteaApiException(response.StatusCode, body, ProviderHttp.GetRetryAfter(response));
+    }
+
+    private static async Task<string> ReadErrorBodyAsync(
+        HttpResponseMessage response,
+        CancellationToken cancellationToken)
+    {
+        using var stream = await response.Content.ReadAsStreamAsync(cancellationToken).ConfigureAwait(false);
+        using var reader = new StreamReader(stream, Encoding.UTF8);
+        var buffer = new char[MaxErrorBodyLength];
+        var read = await reader.ReadBlockAsync(buffer.AsMemory(), cancellationToken).ConfigureAwait(false);
+        return new string(buffer, 0, read);
     }
 
     private static bool HasNextPage(HttpResponseMessage response)
@@ -528,6 +524,7 @@ internal sealed class GiteaApiClient : IGiteaApiClient
         if (!string.IsNullOrWhiteSpace(query.NameContains))
         {
             parameters["q"] = query.NameContains.Trim();
+            parameters["includeDesc"] = "false";
         }
 
         if (!query.IncludeArchived)
@@ -558,7 +555,24 @@ internal sealed class GiteaApiClient : IGiteaApiClient
 
     private static string Encode(string value)
     {
-        return Uri.EscapeDataString(value.Trim());
+        return Uri.EscapeDataString(RequireSegment(value, nameof(value)));
+    }
+
+    /// <summary>
+    /// Trims a path segment and rejects values that URI resolution would treat as
+    /// relative navigation instead of a name.
+    /// </summary>
+    internal static string RequireSegment(string value, string parameterName)
+    {
+        var trimmed = value.Trim();
+        if (trimmed is "." or "..")
+        {
+            throw new ArgumentException(
+                "A Gitea owner or repository name cannot be '.' or '..'.",
+                parameterName);
+        }
+
+        return trimmed;
     }
 
     private static JsonTypeInfo<T> GetTypeInfo<T>()

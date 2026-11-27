@@ -84,8 +84,11 @@ the factory, then supply the selection and settings through `FromEnvironment`,
 100 seconds. Set it with the `request.timeout` key in environment variables,
 YAML, or `UseProvider`. The fluent `WithGitHub` method writes the same key. A
 request that exceeds the timeout fails with a transient `VcsProviderException`. Octokit does not accept a cancellation token on every operation, so
-caller cancellation is best-effort. The request timeout limits in-flight work
-when a timeout layer expires or the caller cancels.
+the provider releases a cancelled caller promptly, but the abandoned HTTP
+request keeps running until it completes or the request timeout expires.
+
+Create one provider and keep it for the lifetime of the application. Disposing
+the provider disposes the HTTP client it owns.
 
 ## GitHub Enterprise Server
 
@@ -151,8 +154,12 @@ sends them.
 `ArgumentException` instead of being ignored.
 
 Create operations use the authenticated user when neither the request nor
-`DefaultOwner` supplies an owner. When an owner is supplied, the repository is
-created in that organization.
+`DefaultOwner` supplies an owner. When an owner is supplied, the provider reads
+the authenticated user: if the owner is that user's login the repository is
+created in the personal account, otherwise it is created in the organization of
+that name. The list owner (`RepositoryQuery.Owner` or `DefaultOwner`) follows the
+same segment rules as the other owners and is rejected with an
+`ArgumentException` when invalid.
 
 ## List repositories
 
@@ -200,8 +207,11 @@ repository and maps other failures normally.
 
 `CreatePullRequestAsync` maps the source branch to GitHub `head`, the target
 branch to `base`, the description to the pull request body, and `Draft` to a
-draft pull request. Both branches must already exist. An invalid base branch or
-a missing branch maps to `VcsConflictException`.
+draft pull request. Both branches must already exist. A pull request that
+already exists for the branches maps to `VcsConflictException`. Other
+`422 Unprocessable Entity` validation failures, such as an invalid base branch or
+a missing branch, map to `VcsProviderException` because they are not state
+conflicts (ADR 0010).
 
 `GetPullRequestAsync` and `ListPullRequestsAsync` return the same normalized
 `PullRequest` model. List filters map as follows:
@@ -209,9 +219,15 @@ a missing branch maps to `VcsConflictException`.
 | Filter | GitHub behavior |
 | --- | --- |
 | `State` | Open, draft, merged, and closed states are mapped from GitHub state, draft flag, and merge timestamp. |
-| `Author` | Filtered on the returned page. |
-| `SourceBranch` | Filtered on the returned page. |
+| `Author` | Filtered on the returned page. The pull request list endpoint has no author filter. |
+| `SourceBranch` | Filtered on the returned page. GitHub `head` needs the `owner:branch` form and would drop pull requests from forks, so it is not used. |
 | `TargetBranch` | Sent as the GitHub `base` filter. |
+
+`State` is narrowed on GitHub to `open`, `closed`, or `all`, and the draft and
+merged distinction is applied afterwards. Because `Author`, `SourceBranch`, and
+the draft and merged states are filtered after GitHub returns a page, a page can
+contain fewer items than `PageSize`, or none, while `HasNextPage` is still
+`true`. Keep paging until `HasNextPage` is `false`.
 
 Draft pull requests set `PullRequestState.Draft` and `IsDraft`. A merged pull
 request sets `PullRequestState.Merged` and `MergedAt`, even though GitHub
@@ -233,8 +249,11 @@ or blocked merge maps to `VcsUnsupportedOperationException` or
 
 `DeleteSourceBranch` deletes the source branch after a successful merge by
 removing its Git reference. GitHub does not delete the branch as part of the
-merge call. A branch that belongs to a fork is not deleted. Branch protection
-can prevent deletion; that failure is surfaced to the caller and is not hidden.
+merge call. A branch that belongs to a fork is not deleted. A branch that GitHub
+or another process already deleted (`404`, or `422` "Reference does not exist")
+counts as deleted, so a successful merge does not fail when the repository uses
+"Automatically delete head branches". Branch protection or missing permission can
+prevent deletion; those failures are surfaced to the caller and are not hidden.
 
 `ClosePullRequestAsync` never merges. It reads the pull request first and skips
 the write when the pull request is already closed or merged, so close is
@@ -306,6 +325,16 @@ await using (provider)
     Console.WriteLine($"Deleted repository: {created.FullName}");
 }
 ```
+
+## Errors
+
+Failures map to the `VcsProviderException` family. A `422` response maps to
+`VcsConflictException` only when GitHub reports that the resource already exists;
+other `422` validation failures map to `VcsProviderException`. Rate limits map to
+`VcsRateLimitException`. `RetryAfter` comes from the `Retry-After` header (seconds
+or HTTP date) used by secondary rate limits and `429` responses, and falls back to
+the `x-ratelimit-reset` time for primary rate limits. It is `null` when GitHub
+sends neither.
 
 ## Not supported in v1
 

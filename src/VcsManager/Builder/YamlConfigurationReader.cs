@@ -102,6 +102,13 @@ public static class YamlConfigurationReader
         string prefix,
         Dictionary<string, string> target)
     {
+        // An aliased mapping can contain itself, which would recurse forever.
+        if (!source.Anchor.IsEmpty)
+        {
+            throw new InvalidOperationException(
+                "YAML anchors and aliases are not supported in provider settings.");
+        }
+
         foreach (var entry in source.Children)
         {
             var keyValue = GetScalar(entry.Key);

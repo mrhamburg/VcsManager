@@ -46,13 +46,13 @@ public sealed class GiteaProvider : IVcsProvider
                 await _client.CreateRepositoryAsync(
                     owner,
                     request with { Name = name },
-                    token)),
+                    token).ConfigureAwait(false)),
             exception => GiteaExceptionMapper.MapRepository(
                 exception,
                 "CreateRepository",
                 owner,
                 name),
-            cancellationToken);
+            cancellationToken).ConfigureAwait(false);
     }
 
     /// <inheritdoc/>
@@ -72,7 +72,7 @@ public sealed class GiteaProvider : IVcsProvider
                 "SeedRepository",
                 owner,
                 name),
-            cancellationToken);
+            cancellationToken).ConfigureAwait(false);
     }
 
     /// <inheritdoc/>
@@ -84,13 +84,13 @@ public sealed class GiteaProvider : IVcsProvider
 
         return await ProviderOperation.ExecuteAsync(
             async token => GiteaMapper.ToRepository(
-                await _client.GetRepositoryAsync(owner, name, token)),
+                await _client.GetRepositoryAsync(owner, name, token).ConfigureAwait(false)),
             exception => GiteaExceptionMapper.MapRepository(
                 exception,
                 "GetRepository",
                 owner,
                 name),
-            cancellationToken);
+            cancellationToken).ConfigureAwait(false);
     }
 
     /// <inheritdoc/>
@@ -113,7 +113,7 @@ public sealed class GiteaProvider : IVcsProvider
                     owner,
                     query,
                     pagination,
-                    token);
+                    token).ConfigureAwait(false);
 
                 return new PagedResult<VcsRepository>
                 {
@@ -128,7 +128,7 @@ public sealed class GiteaProvider : IVcsProvider
                 };
             },
             exception => GiteaExceptionMapper.MapOperation(exception, "ListRepositories"),
-            cancellationToken);
+            cancellationToken).ConfigureAwait(false);
     }
 
     /// <inheritdoc/>
@@ -145,7 +145,7 @@ public sealed class GiteaProvider : IVcsProvider
                 "DeleteRepository",
                 owner,
                 name),
-            cancellationToken);
+            cancellationToken).ConfigureAwait(false);
     }
 
     /// <inheritdoc/>
@@ -157,35 +157,22 @@ public sealed class GiteaProvider : IVcsProvider
 
         try
         {
-            await _client.GetRepositoryAsync(owner, name, cancellationToken);
-            return true;
+            return await ProviderOperation.ExecuteAsync(
+                async token =>
+                {
+                    await _client.GetRepositoryAsync(owner, name, token).ConfigureAwait(false);
+                    return true;
+                },
+                exception => GiteaExceptionMapper.MapRepository(
+                    exception,
+                    "RepositoryExists",
+                    owner,
+                    name),
+                cancellationToken).ConfigureAwait(false);
         }
         catch (RepositoryNotFoundException)
         {
             return false;
-        }
-        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
-        {
-            throw;
-        }
-        catch (VcsProviderException)
-        {
-            throw;
-        }
-        catch (Exception exception)
-        {
-            var mapped = GiteaExceptionMapper.MapRepository(
-                exception,
-                "RepositoryExists",
-                owner,
-                name);
-
-            if (mapped is RepositoryNotFoundException)
-            {
-                return false;
-            }
-
-            throw mapped;
         }
     }
 
@@ -201,13 +188,13 @@ public sealed class GiteaProvider : IVcsProvider
 
         return await ProviderOperation.ExecuteAsync(
             async token => GiteaMapper.ToPullRequest(
-                await _client.CreatePullRequestAsync(owner, name, request, token)),
+                await _client.CreatePullRequestAsync(owner, name, request, token).ConfigureAwait(false)),
             exception => GiteaExceptionMapper.MapRepository(
                 exception,
                 "CreatePullRequest",
                 owner,
                 name),
-            cancellationToken);
+            cancellationToken).ConfigureAwait(false);
     }
 
     /// <inheritdoc/>
@@ -222,13 +209,13 @@ public sealed class GiteaProvider : IVcsProvider
 
         return await ProviderOperation.ExecuteAsync(
             async token => GiteaMapper.ToPullRequest(
-                await _client.GetPullRequestAsync(owner, name, number, token)),
+                await _client.GetPullRequestAsync(owner, name, number, token).ConfigureAwait(false)),
             exception => GiteaExceptionMapper.MapPullRequest(
                 exception,
                 "GetPullRequest",
                 resolved,
                 number),
-            cancellationToken);
+            cancellationToken).ConfigureAwait(false);
     }
 
     /// <inheritdoc/>
@@ -250,7 +237,7 @@ public sealed class GiteaProvider : IVcsProvider
                     name,
                     query,
                     pagination,
-                    token);
+                    token).ConfigureAwait(false);
 
                 return new PagedResult<PullRequest>
                 {
@@ -269,7 +256,7 @@ public sealed class GiteaProvider : IVcsProvider
                 "ListPullRequests",
                 owner,
                 name),
-            cancellationToken);
+            cancellationToken).ConfigureAwait(false);
     }
 
     /// <inheritdoc/>
@@ -285,65 +272,30 @@ public sealed class GiteaProvider : IVcsProvider
         RequestValidation.ValidateMergeMethod(request.Method);
         var resolved = RepositoryRefOf(owner, name);
 
-        GiteaPullRequest current;
-        try
-        {
-            current = await _client.GetPullRequestAsync(owner, name, number, cancellationToken);
-        }
-        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
-        {
-            throw;
-        }
-        catch (VcsProviderException)
-        {
-            throw;
-        }
-        catch (Exception exception)
-        {
-            throw GiteaExceptionMapper.MapPullRequest(
+        var current = await ProviderOperation.ExecuteAsync(
+            token => _client.GetPullRequestAsync(owner, name, number, token),
+            exception => GiteaExceptionMapper.MapPullRequest(
                 exception,
                 "MergePullRequest",
                 resolved,
-                number);
-        }
+                number),
+            cancellationToken).ConfigureAwait(false);
 
-        if (current.State == PullRequestState.Merged)
-        {
-            return GiteaMapper.ToPullRequest(current);
-        }
-
-        if (current.State == PullRequestState.Closed)
+        if (current.State is PullRequestState.Merged or PullRequestState.Closed)
         {
             throw new VcsConflictException(
-                $"Pull request #{number} in repository '{resolved.Name}' is closed and cannot be merged.");
+                $"Pull request #{number} in repository '{resolved.Name}' is not open and cannot be merged.");
         }
 
-        try
-        {
-            var merged = await _client.MergePullRequestAsync(
-                owner,
-                name,
-                number,
-                request,
-                cancellationToken);
-            return GiteaMapper.ToPullRequest(merged);
-        }
-        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
-        {
-            throw;
-        }
-        catch (VcsProviderException)
-        {
-            throw;
-        }
-        catch (Exception exception)
-        {
-            throw GiteaExceptionMapper.MapPullRequest(
+        return await ProviderOperation.ExecuteAsync(
+            async token => GiteaMapper.ToPullRequest(
+                await _client.MergePullRequestAsync(owner, name, number, request, token).ConfigureAwait(false)),
+            exception => GiteaExceptionMapper.MapPullRequest(
                 exception,
                 "MergePullRequest",
                 resolved,
-                number);
-        }
+                number),
+            cancellationToken).ConfigureAwait(false);
     }
 
     /// <inheritdoc/>
@@ -356,58 +308,29 @@ public sealed class GiteaProvider : IVcsProvider
         RequestValidation.ValidatePullRequestNumber(number);
         var resolved = RepositoryRefOf(owner, name);
 
-        GiteaPullRequest current;
-        try
-        {
-            current = await _client.GetPullRequestAsync(owner, name, number, cancellationToken);
-        }
-        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
-        {
-            throw;
-        }
-        catch (VcsProviderException)
-        {
-            throw;
-        }
-        catch (Exception exception)
-        {
-            throw GiteaExceptionMapper.MapPullRequest(
+        var current = await ProviderOperation.ExecuteAsync(
+            token => _client.GetPullRequestAsync(owner, name, number, token),
+            exception => GiteaExceptionMapper.MapPullRequest(
                 exception,
                 "ClosePullRequest",
                 resolved,
-                number);
-        }
+                number),
+            cancellationToken).ConfigureAwait(false);
 
         if (current.State is PullRequestState.Closed or PullRequestState.Merged)
         {
             return GiteaMapper.ToPullRequest(current);
         }
 
-        try
-        {
-            var closed = await _client.ClosePullRequestAsync(
-                owner,
-                name,
-                number,
-                cancellationToken);
-            return GiteaMapper.ToPullRequest(closed);
-        }
-        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
-        {
-            throw;
-        }
-        catch (VcsProviderException)
-        {
-            throw;
-        }
-        catch (Exception exception)
-        {
-            throw GiteaExceptionMapper.MapPullRequest(
+        return await ProviderOperation.ExecuteAsync(
+            async token => GiteaMapper.ToPullRequest(
+                await _client.ClosePullRequestAsync(owner, name, number, token).ConfigureAwait(false)),
+            exception => GiteaExceptionMapper.MapPullRequest(
                 exception,
                 "ClosePullRequest",
                 resolved,
-                number);
-        }
+                number),
+            cancellationToken).ConfigureAwait(false);
     }
 
     /// <inheritdoc/>
@@ -427,13 +350,15 @@ public sealed class GiteaProvider : IVcsProvider
                 nameof(owner));
         }
 
-        return resolved.Trim();
+        return GiteaApiClient.RequireSegment(resolved, nameof(owner));
     }
 
     private string? ResolveOptionalOwner(string? owner)
     {
         var resolved = string.IsNullOrWhiteSpace(owner) ? _options.DefaultOwner : owner;
-        return string.IsNullOrWhiteSpace(resolved) ? null : resolved.Trim();
+        return string.IsNullOrWhiteSpace(resolved)
+            ? null
+            : GiteaApiClient.RequireSegment(resolved, nameof(owner));
     }
 
     private (string Owner, string Name) ResolveRepository(RepositoryRef repository)
@@ -442,14 +367,18 @@ public sealed class GiteaProvider : IVcsProvider
         RejectProject(repository.Project, nameof(repository));
 
         var owner = ResolveOwner(repository.Owner);
-        var name = RequestValidation.RequireValue(repository.Name, "A repository name is required.", nameof(repository));
+        var name = GiteaApiClient.RequireSegment(
+            RequestValidation.RequireValue(repository.Name, "A repository name is required.", nameof(repository)),
+            nameof(repository));
 
         return (owner, name);
     }
 
     private void ValidateCreateRepositoryRequest(CreateRepositoryRequest request)
     {
-        RequestValidation.RequireValue(request.Name, "A repository name is required.", nameof(request));
+        GiteaApiClient.RequireSegment(
+            RequestValidation.RequireValue(request.Name, "A repository name is required.", nameof(request)),
+            nameof(request));
         RejectProject(request.Project, nameof(request));
         _ = ResolveOwner(request.Owner);
 

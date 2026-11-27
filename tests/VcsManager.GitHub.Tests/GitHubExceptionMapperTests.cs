@@ -45,7 +45,6 @@ public sealed class GitHubExceptionMapperTests
     [InlineData(HttpStatusCode.Forbidden, typeof(VcsAuthorizationException))]
     [InlineData(HttpStatusCode.MethodNotAllowed, typeof(VcsUnsupportedOperationException))]
     [InlineData(HttpStatusCode.Conflict, typeof(VcsConflictException))]
-    [InlineData(HttpStatusCode.UnprocessableEntity, typeof(VcsConflictException))]
     [InlineData(HttpStatusCode.TooManyRequests, typeof(VcsRateLimitException))]
     [InlineData(HttpStatusCode.InternalServerError, typeof(VcsProviderException))]
     public void MapRepository_MapsStatusCodes(HttpStatusCode statusCode, Type expectedType)
@@ -65,6 +64,141 @@ public sealed class GitHubExceptionMapperTests
         {
             Assert.True(((VcsProviderException)mapped).IsTransient);
         }
+    }
+
+    [Fact]
+    public void MapRepository_UnprocessableEntityValidation_MapsToNonTransientProviderException()
+    {
+        var exception = new ApiException("Validation Failed", HttpStatusCode.UnprocessableEntity);
+
+        var mapped = GitHubExceptionMapper.MapRepository(exception, "CreatePullRequest", "owner", "repo");
+
+        var providerException = Assert.IsType<VcsProviderException>(mapped);
+        Assert.False(providerException.IsTransient);
+        Assert.Same(exception, providerException.InnerException);
+    }
+
+    [Theory]
+    [InlineData("""{"message":"Repository creation failed.","errors":[{"resource":"Repository","code":"custom","field":"name","message":"name already exists on this account"}]}""")]
+    [InlineData("""{"message":"Validation Failed","errors":[{"resource":"Issue","code":"already_exists","field":"head"}]}""")]
+    [InlineData("""{"message":"Validation Failed","errors":[{"resource":"PullRequest","code":"custom","message":"A pull request already exists for owner:feature."}]}""")]
+    [InlineData("""{"message":"Reference already exists"}""")]
+    public void MapRepository_UnprocessableEntityAlreadyExists_MapsToConflict(string body)
+    {
+        var exception = new ApiValidationException(new TestResponse(
+            HttpStatusCode.UnprocessableEntity,
+            body,
+            new Dictionary<string, string>()));
+
+        var mapped = GitHubExceptionMapper.MapRepository(exception, "CreateRepository", "owner", "repo");
+
+        Assert.IsType<VcsConflictException>(mapped);
+    }
+
+    [Fact]
+    public void MapRepository_UnprocessableEntityWithOtherValidationErrors_MapsToProviderException()
+    {
+        var exception = new ApiValidationException(new TestResponse(
+            HttpStatusCode.UnprocessableEntity,
+            """{"message":"Validation Failed","errors":[{"resource":"PullRequest","code":"invalid","field":"base"}]}""",
+            new Dictionary<string, string>()));
+
+        var mapped = GitHubExceptionMapper.MapRepository(exception, "CreatePullRequest", "owner", "repo");
+
+        Assert.IsNotType<VcsConflictException>(Assert.IsType<VcsProviderException>(mapped));
+    }
+
+    [Fact]
+    public void MapRepository_PrimaryRateLimit_UsesResetWhenRetryAfterIsMissing()
+    {
+        var reset = DateTimeOffset.UtcNow.AddSeconds(120).ToUnixTimeSeconds();
+        var exception = new RateLimitExceededException(RateLimitResponse(
+            ("X-RateLimit-Limit", "60"),
+            ("X-RateLimit-Remaining", "0"),
+            ("X-RateLimit-Reset", reset.ToString(System.Globalization.CultureInfo.InvariantCulture))));
+
+        var mapped = GitHubExceptionMapper.MapRepository(exception, "GetRepository", "owner", "repo");
+
+        var rateLimit = Assert.IsType<VcsRateLimitException>(mapped);
+        Assert.InRange(rateLimit.RetryAfter!.Value, TimeSpan.FromSeconds(100), TimeSpan.FromSeconds(120));
+    }
+
+    [Fact]
+    public void MapRepository_PrimaryRateLimit_PrefersRetryAfterHeader()
+    {
+        var reset = DateTimeOffset.UtcNow.AddSeconds(3600).ToUnixTimeSeconds();
+        var exception = new RateLimitExceededException(RateLimitResponse(
+            ("Retry-After", "7"),
+            ("X-RateLimit-Limit", "60"),
+            ("X-RateLimit-Remaining", "0"),
+            ("X-RateLimit-Reset", reset.ToString(System.Globalization.CultureInfo.InvariantCulture))));
+
+        var mapped = GitHubExceptionMapper.MapRepository(exception, "GetRepository", "owner", "repo");
+
+        Assert.Equal(TimeSpan.FromSeconds(7), Assert.IsType<VcsRateLimitException>(mapped).RetryAfter);
+    }
+
+    [Fact]
+    public void MapRepository_SecondaryRateLimit_UsesRetryAfterHeader()
+    {
+        var exception = new SecondaryRateLimitExceededException(RateLimitResponse(("retry-after", "30")));
+
+        var mapped = GitHubExceptionMapper.MapRepository(exception, "GetRepository", "owner", "repo");
+
+        var rateLimit = Assert.IsType<VcsRateLimitException>(mapped);
+        Assert.Equal(TimeSpan.FromSeconds(30), rateLimit.RetryAfter);
+        Assert.Same(exception, rateLimit.InnerException);
+    }
+
+    [Fact]
+    public void MapRepository_SecondaryRateLimit_SupportsHttpDateRetryAfter()
+    {
+        var date = DateTimeOffset.UtcNow.AddMinutes(5).ToString("R");
+        var exception = new SecondaryRateLimitExceededException(RateLimitResponse(("Retry-After", date)));
+
+        var mapped = GitHubExceptionMapper.MapRepository(exception, "GetRepository", "owner", "repo");
+
+        var rateLimit = Assert.IsType<VcsRateLimitException>(mapped);
+        Assert.InRange(rateLimit.RetryAfter!.Value, TimeSpan.FromMinutes(4), TimeSpan.FromMinutes(5));
+    }
+
+    [Fact]
+    public void MapRepository_SecondaryRateLimitWithoutHeaders_HasNoRetryAfter()
+    {
+        var exception = new SecondaryRateLimitExceededException(RateLimitResponse());
+
+        var mapped = GitHubExceptionMapper.MapRepository(exception, "GetRepository", "owner", "repo");
+
+        Assert.Null(Assert.IsType<VcsRateLimitException>(mapped).RetryAfter);
+    }
+
+    [Fact]
+    public void MapRepository_TooManyRequestsWithRetryAfter_UsesHeader()
+    {
+        var exception = new ApiException(new TestResponse(
+            HttpStatusCode.TooManyRequests,
+            """{"message":"Too many requests"}""",
+            new Dictionary<string, string> { ["Retry-After"] = "12" }));
+
+        var mapped = GitHubExceptionMapper.MapRepository(exception, "GetRepository", "owner", "repo");
+
+        Assert.Equal(TimeSpan.FromSeconds(12), Assert.IsType<VcsRateLimitException>(mapped).RetryAfter);
+    }
+
+    [Theory]
+    [InlineData(HttpStatusCode.NotFound, "Not Found", true)]
+    [InlineData(HttpStatusCode.UnprocessableEntity, "Reference does not exist", true)]
+    [InlineData(HttpStatusCode.UnprocessableEntity, "Validation Failed", false)]
+    [InlineData(HttpStatusCode.Forbidden, "Forbidden", false)]
+    [InlineData(HttpStatusCode.InternalServerError, "Reference does not exist", false)]
+    public void IsMissingReference_ClassifiesStatusAndMessage(
+        HttpStatusCode status,
+        string message,
+        bool expected)
+    {
+        Assert.Equal(
+            expected,
+            GitHubExceptionMapper.IsMissingReference(new ApiException(message, status)));
     }
 
     [Fact]
@@ -102,6 +236,14 @@ public sealed class GitHubExceptionMapperTests
         var mapped = GitHubExceptionMapper.MapOperation(exception, "MergePullRequest");
 
         Assert.Same(exception, mapped);
+    }
+
+    private static TestResponse RateLimitResponse(params (string Name, string Value)[] headers)
+    {
+        return new TestResponse(
+            HttpStatusCode.Forbidden,
+            """{"message":"rate limit"}""",
+            headers.ToDictionary(header => header.Name, header => header.Value, StringComparer.OrdinalIgnoreCase));
     }
 
     [Fact]

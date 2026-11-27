@@ -16,9 +16,18 @@ public sealed class OtelTraceLayer : IVcsProviderLayer
     /// <exception cref="ArgumentException">The source or provider name is empty or whitespace.</exception>
     public OtelTraceLayer(OtelTraceLayerOptions? options = null)
     {
-        _options = options ?? new OtelTraceLayerOptions();
-        ArgumentException.ThrowIfNullOrWhiteSpace(_options.ActivitySourceName);
-        ArgumentException.ThrowIfNullOrWhiteSpace(_options.ProviderName);
+        // Copy the values so that later changes to the caller's options object
+        // cannot bypass the validation below.
+        var source = options ?? new OtelTraceLayerOptions();
+        ArgumentException.ThrowIfNullOrWhiteSpace(source.ActivitySourceName);
+        ArgumentException.ThrowIfNullOrWhiteSpace(source.ProviderName);
+        _options = new OtelTraceLayerOptions
+        {
+            ActivitySourceName = source.ActivitySourceName,
+            ActivitySourceVersion = source.ActivitySourceVersion,
+            ProviderName = source.ProviderName,
+            RecordException = source.RecordException,
+        };
     }
 
     /// <inheritdoc/>
@@ -41,7 +50,7 @@ public sealed class OtelTraceLayer : IVcsProviderLayer
             string operation,
             string? repository,
             int? pullRequestNumber,
-            Func<CancellationToken, Task<T>> call,
+            Func<CancellationToken, Task<T>> providerCall,
             CancellationToken cancellationToken)
         {
             using var activity = _activitySource.StartActivity(operation, ActivityKind.Client);
@@ -60,7 +69,7 @@ public sealed class OtelTraceLayer : IVcsProviderLayer
 
             try
             {
-                var result = await call(cancellationToken);
+                var result = await providerCall(cancellationToken).ConfigureAwait(false);
                 activity?.SetStatus(ActivityStatusCode.Ok);
                 return result;
             }

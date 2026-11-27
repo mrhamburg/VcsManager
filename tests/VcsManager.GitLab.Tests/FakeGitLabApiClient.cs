@@ -313,7 +313,7 @@ internal sealed class FakeGitLabApiClient : IGitLabApiClient
         return ValueTask.CompletedTask;
     }
 
-    private GitLabPage<T> Paginate<T>(
+    private static GitLabPage<T> Paginate<T>(
         IEnumerable<T> source,
         PaginationOptions pagination,
         Func<IEnumerable<T>, IEnumerable<T>> selector)

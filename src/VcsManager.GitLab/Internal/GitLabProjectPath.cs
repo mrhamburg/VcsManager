@@ -35,7 +35,15 @@ internal static class GitLabProjectPath
                 nameof(owner));
         }
 
-        return string.Join("/", segments);
+        var namespacePath = string.Join("/", segments);
+        if (namespacePath.Split('/').Any(segment => segment is "" or "." or ".."))
+        {
+            throw new ArgumentException(
+                "A GitLab namespace cannot contain empty, '.' or '..' path segments.",
+                nameof(owner));
+        }
+
+        return namespacePath;
     }
 
     public static string Encode(string path)

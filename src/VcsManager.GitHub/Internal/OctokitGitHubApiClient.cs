@@ -1,16 +1,25 @@
 using System.Globalization;
 using System.Net;
 using Octokit;
+using Octokit.Internal;
 using OctoPullRequest = Octokit.PullRequest;
 
 namespace VcsManager.GitHub.Internal;
 
+/// <summary>
+/// Octokit-backed GitHub client. Octokit does not take a cancellation token on most
+/// operations, so each call is wrapped in <c>WaitAsync</c>: a cancelled caller is released
+/// promptly while <see cref="GitHubOptions.RequestTimeout"/> bounds the abandoned request.
+/// Create one provider and keep it for the lifetime of the application; disposing it
+/// releases the underlying HTTP client.
+/// </summary>
 internal sealed class OctokitGitHubApiClient : IGitHubApiClient
 {
     private const string ProductName = "VcsManager";
 
     private readonly GitHubClient _client;
     private readonly Uri _baseAddress;
+    private readonly IDisposable? _httpClient;
 
     internal Uri BaseAddress => _baseAddress;
 
@@ -20,11 +29,24 @@ internal sealed class OctokitGitHubApiClient : IGitHubApiClient
 
         options.Validate();
         _baseAddress = new Uri(options.BaseUrl.TrimEnd('/') + "/", UriKind.Absolute);
-        _client = new GitHubClient(new ProductHeaderValue(ProductName), _baseAddress)
-        {
-            Credentials = new Credentials(options.Token),
-        };
+
+        // Own the HTTP client so DisposeAsync can release it.
+        var httpClient = new HttpClientAdapter(() => HttpMessageHandlerFactory.CreateDefault());
+        _httpClient = httpClient;
+        _client = new GitHubClient(
+            new Connection(
+                new ProductHeaderValue(ProductName),
+                _baseAddress,
+                new InMemoryCredentialStore(new Credentials(options.Token)),
+                httpClient,
+                new SimpleJsonSerializer()));
         _client.SetRequestTimeout(options.RequestTimeout);
+    }
+
+    internal OctokitGitHubApiClient(GitHubClient client, Uri baseAddress)
+    {
+        _client = client;
+        _baseAddress = baseAddress;
     }
 
     public async Task<GitHubRepository> CreateRepositoryAsync(
@@ -40,9 +62,16 @@ internal sealed class OctokitGitHubApiClient : IGitHubApiClient
         };
 
         cancellationToken.ThrowIfCancellationRequested();
-        var repository = owner is null
-            ? await _client.Repository.Create(newRepository)
-            : await _client.Repository.Create(owner, newRepository);
+
+        // The organization endpoint returns 404 for a personal account, so create under
+        // the authenticated user when the owner is that user.
+        var createForUser = owner is null || string.Equals(
+            owner,
+            (await _client.User.Current().WaitAsync(cancellationToken).ConfigureAwait(false)).Login,
+            StringComparison.OrdinalIgnoreCase);
+        var repository = await (createForUser
+            ? _client.Repository.Create(newRepository)
+            : _client.Repository.Create(owner!, newRepository)).WaitAsync(cancellationToken).ConfigureAwait(false);
 
         if (!string.IsNullOrWhiteSpace(request.DefaultBranch) &&
             !string.IsNullOrWhiteSpace(repository.DefaultBranch) &&
@@ -52,7 +81,7 @@ internal sealed class OctokitGitHubApiClient : IGitHubApiClient
             repository = await _client.Repository.Edit(
                 owner ?? repository.Owner.Login,
                 request.Name,
-                new RepositoryUpdate { DefaultBranch = request.DefaultBranch });
+                new RepositoryUpdate { DefaultBranch = request.DefaultBranch }).WaitAsync(cancellationToken).ConfigureAwait(false);
         }
 
         return MapRepository(repository);
@@ -65,8 +94,8 @@ internal sealed class OctokitGitHubApiClient : IGitHubApiClient
         CancellationToken cancellationToken)
     {
         cancellationToken.ThrowIfCancellationRequested();
-        var repository = await _client.Repository.Get(owner, name);
-        await EnsureEmptyRepositoryAsync(owner, name, cancellationToken);
+        var repository = await _client.Repository.Get(owner, name).WaitAsync(cancellationToken).ConfigureAwait(false);
+        await EnsureEmptyRepositoryAsync(owner, name, cancellationToken).ConfigureAwait(false);
 
         var commitMessage = request.CommitMessage ?? "Initial commit";
 
@@ -83,7 +112,7 @@ internal sealed class OctokitGitHubApiClient : IGitHubApiClient
                 commitMessage,
                 Convert.ToBase64String(firstFile.Content.Span),
                 request.Branch,
-                convertContentToBase64: false));
+                convertContentToBase64: false)).WaitAsync(cancellationToken).ConfigureAwait(false);
 
         var treeItems = new List<NewTreeItem>(request.Files.Count);
         foreach (var file in request.Files)
@@ -96,7 +125,7 @@ internal sealed class OctokitGitHubApiClient : IGitHubApiClient
                 {
                     Content = Convert.ToBase64String(file.Content.Span),
                     Encoding = EncodingType.Base64,
-                });
+                }).WaitAsync(cancellationToken).ConfigureAwait(false);
 
             treeItems.Add(new NewTreeItem
             {
@@ -114,19 +143,19 @@ internal sealed class OctokitGitHubApiClient : IGitHubApiClient
             newTree.Tree.Add(treeItem);
         }
 
-        var tree = await _client.Git.Tree.Create(owner, name, newTree);
+        var tree = await _client.Git.Tree.Create(owner, name, newTree).WaitAsync(cancellationToken).ConfigureAwait(false);
         cancellationToken.ThrowIfCancellationRequested();
         var commit = await _client.Git.Commit.Create(
             owner,
             name,
-            new NewCommit(commitMessage, tree.Sha));
+            new NewCommit(commitMessage, tree.Sha)).WaitAsync(cancellationToken).ConfigureAwait(false);
 
         cancellationToken.ThrowIfCancellationRequested();
         await _client.Git.Reference.Update(
             owner,
             name,
             $"heads/{request.Branch}",
-            new ReferenceUpdate(commit.Sha, force: true));
+            new ReferenceUpdate(commit.Sha, force: true)).WaitAsync(cancellationToken).ConfigureAwait(false);
 
         if (!string.Equals(repository.DefaultBranch, request.Branch, StringComparison.Ordinal))
         {
@@ -134,7 +163,7 @@ internal sealed class OctokitGitHubApiClient : IGitHubApiClient
             await _client.Repository.Edit(
                 owner,
                 name,
-                new RepositoryUpdate { DefaultBranch = request.Branch });
+                new RepositoryUpdate { DefaultBranch = request.Branch }).WaitAsync(cancellationToken).ConfigureAwait(false);
         }
     }
 
@@ -144,7 +173,7 @@ internal sealed class OctokitGitHubApiClient : IGitHubApiClient
         CancellationToken cancellationToken)
     {
         cancellationToken.ThrowIfCancellationRequested();
-        return MapRepository(await _client.Repository.Get(owner, name));
+        return MapRepository(await _client.Repository.Get(owner, name).WaitAsync(cancellationToken).ConfigureAwait(false));
     }
 
     public async Task DeleteRepositoryAsync(
@@ -153,7 +182,7 @@ internal sealed class OctokitGitHubApiClient : IGitHubApiClient
         CancellationToken cancellationToken)
     {
         cancellationToken.ThrowIfCancellationRequested();
-        await _client.Repository.Delete(owner, name);
+        await _client.Repository.Delete(owner, name).WaitAsync(cancellationToken).ConfigureAwait(false);
     }
 
     public async Task<GitHubPage<GitHubRepository>> ListRepositoriesAsync(
@@ -189,7 +218,7 @@ internal sealed class OctokitGitHubApiClient : IGitHubApiClient
             BuildUri(path),
             parameters,
             "application/vnd.github+json",
-            cancellationToken);
+            cancellationToken).ConfigureAwait(false);
         var items = response.Body.Select(MapRepository).ToArray();
 
         return new GitHubPage<GitHubRepository>(items, HasNextPage(response.HttpResponse));
@@ -211,7 +240,7 @@ internal sealed class OctokitGitHubApiClient : IGitHubApiClient
         };
 
         cancellationToken.ThrowIfCancellationRequested();
-        return MapPullRequest(await _client.PullRequest.Create(owner, name, newPullRequest));
+        return MapPullRequest(await _client.PullRequest.Create(owner, name, newPullRequest).WaitAsync(cancellationToken).ConfigureAwait(false));
     }
 
     public async Task<GitHubPullRequest> GetPullRequestAsync(
@@ -221,7 +250,7 @@ internal sealed class OctokitGitHubApiClient : IGitHubApiClient
         CancellationToken cancellationToken)
     {
         cancellationToken.ThrowIfCancellationRequested();
-        return MapPullRequest(await _client.PullRequest.Get(owner, name, number));
+        return MapPullRequest(await _client.PullRequest.Get(owner, name, number).WaitAsync(cancellationToken).ConfigureAwait(false));
     }
 
     public async Task<GitHubPage<GitHubPullRequest>> ListPullRequestsAsync(
@@ -244,7 +273,7 @@ internal sealed class OctokitGitHubApiClient : IGitHubApiClient
             BuildUri(path),
             parameters,
             "application/vnd.github+json",
-            cancellationToken);
+            cancellationToken).ConfigureAwait(false);
         var items = response.Body.Select(MapPullRequest).ToArray();
 
         return new GitHubPage<GitHubPullRequest>(items, HasNextPage(response.HttpResponse));
@@ -265,7 +294,7 @@ internal sealed class OctokitGitHubApiClient : IGitHubApiClient
         };
 
         cancellationToken.ThrowIfCancellationRequested();
-        var result = await _client.PullRequest.Merge(owner, name, number, merge);
+        var result = await _client.PullRequest.Merge(owner, name, number, merge).WaitAsync(cancellationToken).ConfigureAwait(false);
         if (!result.Merged)
         {
             throw new VcsConflictException(
@@ -274,7 +303,7 @@ internal sealed class OctokitGitHubApiClient : IGitHubApiClient
         }
 
         cancellationToken.ThrowIfCancellationRequested();
-        return MapPullRequest(await _client.PullRequest.Get(owner, name, number));
+        return MapPullRequest(await _client.PullRequest.Get(owner, name, number).WaitAsync(cancellationToken).ConfigureAwait(false));
     }
 
     public async Task<GitHubPullRequest> ClosePullRequestAsync(
@@ -289,7 +318,7 @@ internal sealed class OctokitGitHubApiClient : IGitHubApiClient
                 owner,
                 name,
                 number,
-                new PullRequestUpdate { State = ItemState.Closed }));
+                new PullRequestUpdate { State = ItemState.Closed }).WaitAsync(cancellationToken).ConfigureAwait(false));
     }
 
     public async Task DeleteBranchAsync(
@@ -299,11 +328,12 @@ internal sealed class OctokitGitHubApiClient : IGitHubApiClient
         CancellationToken cancellationToken)
     {
         cancellationToken.ThrowIfCancellationRequested();
-        await _client.Git.Reference.Delete(owner, name, $"heads/{branch}");
+        await _client.Git.Reference.Delete(owner, name, $"heads/{branch}").WaitAsync(cancellationToken).ConfigureAwait(false);
     }
 
     public ValueTask DisposeAsync()
     {
+        _httpClient?.Dispose();
         return ValueTask.CompletedTask;
     }
 
@@ -316,7 +346,7 @@ internal sealed class OctokitGitHubApiClient : IGitHubApiClient
 
         try
         {
-            var references = await _client.Git.Reference.GetAll(owner, name);
+            var references = await _client.Git.Reference.GetAll(owner, name).WaitAsync(cancellationToken).ConfigureAwait(false);
             if (references.Count > 0)
             {
                 throw new VcsConflictException(

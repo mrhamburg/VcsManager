@@ -17,9 +17,18 @@ public sealed class OtelMetricsLayer : IVcsProviderLayer
     /// <exception cref="ArgumentException">The meter or provider name is empty or whitespace.</exception>
     public OtelMetricsLayer(OtelMetricsLayerOptions? options = null)
     {
-        _options = options ?? new OtelMetricsLayerOptions();
-        ArgumentException.ThrowIfNullOrWhiteSpace(_options.MeterName);
-        ArgumentException.ThrowIfNullOrWhiteSpace(_options.ProviderName);
+        // Copy the values so that later changes to the caller's options object
+        // cannot bypass the validation below.
+        var source = options ?? new OtelMetricsLayerOptions();
+        ArgumentException.ThrowIfNullOrWhiteSpace(source.MeterName);
+        ArgumentException.ThrowIfNullOrWhiteSpace(source.ProviderName);
+        _options = new OtelMetricsLayerOptions
+        {
+            MeterName = source.MeterName,
+            MeterVersion = source.MeterVersion,
+            MetricPrefix = source.MetricPrefix,
+            ProviderName = source.ProviderName,
+        };
     }
 
     /// <inheritdoc/>
@@ -64,16 +73,16 @@ public sealed class OtelMetricsLayer : IVcsProviderLayer
             string operation,
             string? repository,
             int? pullRequestNumber,
-            Func<CancellationToken, Task<T>> call,
+            Func<CancellationToken, Task<T>> providerCall,
             CancellationToken cancellationToken)
         {
-            var tags = CreateTags(operation, repository, pullRequestNumber);
+            var tags = CreateTags(operation);
             _callCounter.Add(1, tags);
             var started = Stopwatch.GetTimestamp();
 
             try
             {
-                var result = await call(cancellationToken);
+                var result = await providerCall(cancellationToken).ConfigureAwait(false);
                 var successTags = tags;
                 successTags.Add("outcome", "success");
                 _duration.Record(Stopwatch.GetElapsedTime(started).TotalMilliseconds, successTags);
@@ -95,25 +104,15 @@ public sealed class OtelMetricsLayer : IVcsProviderLayer
             return base.DisposeAsync();
         }
 
-        private TagList CreateTags(string operation, string? repository, int? pullRequestNumber)
+        // Repository and pull request tags are deliberately not emitted: they have
+        // unbounded cardinality. They stay available on traces.
+        private TagList CreateTags(string operation)
         {
-            var tags = new TagList
+            return new TagList
             {
                 { "provider", _providerName },
                 { "operation", operation },
             };
-
-            if (!string.IsNullOrWhiteSpace(repository))
-            {
-                tags.Add("repository", repository);
-            }
-
-            if (pullRequestNumber is not null)
-            {
-                tags.Add("pull_request", pullRequestNumber.Value);
-            }
-
-            return tags;
         }
 
         private static string NormalizePrefix(string prefix)

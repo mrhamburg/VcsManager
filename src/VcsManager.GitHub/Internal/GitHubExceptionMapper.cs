@@ -1,3 +1,4 @@
+using System.Globalization;
 using System.Net;
 using Octokit;
 using VcsManager.Internal;
@@ -51,25 +52,19 @@ internal static class GitHubExceptionMapper
 
     public static bool IsInternalVisibilityUnsupported(Exception exception)
     {
-        if (exception is not ApiException apiException ||
-            apiException.StatusCode != HttpStatusCode.UnprocessableEntity)
-        {
-            return false;
-        }
+        return exception is ApiException { StatusCode: HttpStatusCode.UnprocessableEntity } apiException &&
+            ApiErrorContains(apiException, "internal");
+    }
 
-        if (apiException.Message.Contains("internal", StringComparison.OrdinalIgnoreCase))
-        {
-            return true;
-        }
-
-        if (apiException.ApiError?.Message?.Contains("internal", StringComparison.OrdinalIgnoreCase) == true)
-        {
-            return true;
-        }
-
-        return apiException.ApiError?.Errors?.Any(detail =>
-            detail.Message?.Contains("internal", StringComparison.OrdinalIgnoreCase) == true ||
-            detail.Code?.Contains("internal", StringComparison.OrdinalIgnoreCase) == true) == true;
+    /// <summary>
+    /// Returns <see langword="true"/> when the exception is the result of deleting a
+    /// reference that no longer exists (404, or 422 "Reference does not exist").
+    /// </summary>
+    public static bool IsMissingReference(Exception exception)
+    {
+        return exception is ApiException { StatusCode: HttpStatusCode.NotFound } ||
+            (exception is ApiException { StatusCode: HttpStatusCode.UnprocessableEntity } apiException &&
+                ApiErrorContains(apiException, "reference does not exist"));
     }
 
     public static Exception MapOperation(Exception exception, string operation)
@@ -101,7 +96,7 @@ internal static class GitHubExceptionMapper
         {
             RateLimitExceededException rateLimit => new VcsRateLimitException(
                 $"{message}: {rateLimit.Message}",
-                rateLimit.GetRetryAfterTimeSpan(),
+                GetRetryAfter(rateLimit),
                 rateLimit),
             SecondaryRateLimitExceededException secondaryRateLimit => new VcsRateLimitException(
                 $"{message}: {secondaryRateLimit.Message}",
@@ -120,9 +115,6 @@ internal static class GitHubExceptionMapper
             PullRequestMismatchException conflict => new VcsConflictException(
                 $"{message}: {conflict.Message}",
                 conflict),
-            ApiValidationException validation => new VcsConflictException(
-                $"{message}: {validation.Message}",
-                validation),
             ApiException api => MapApiException(api, operation, message, notFound),
             HttpRequestException http => new VcsProviderException(
                 $"{message}: {http.Message}",
@@ -162,7 +154,10 @@ internal static class GitHubExceptionMapper
             HttpStatusCode.Conflict => new VcsConflictException(
                 $"{message}: {exception.Message}",
                 exception),
-            HttpStatusCode.UnprocessableEntity => new VcsConflictException(
+            HttpStatusCode.UnprocessableEntity when IsAlreadyExists(exception) => new VcsConflictException(
+                $"{message}: {exception.Message}",
+                exception),
+            HttpStatusCode.UnprocessableEntity => new VcsProviderException(
                 $"{message}: {exception.Message}",
                 exception),
             HttpStatusCode.TooManyRequests => new VcsRateLimitException(
@@ -177,16 +172,55 @@ internal static class GitHubExceptionMapper
         };
     }
 
+    private static bool IsAlreadyExists(ApiException exception)
+    {
+        return ApiErrorContains(exception, "already exists", "already_exists", "already been taken");
+    }
+
+    private static bool ApiErrorContains(ApiException exception, params string[] terms)
+    {
+        return terms.Any(term =>
+            exception.Message.Contains(term, StringComparison.OrdinalIgnoreCase) ||
+            exception.ApiError?.Message?.Contains(term, StringComparison.OrdinalIgnoreCase) == true ||
+            exception.ApiError?.Errors?.Any(detail =>
+                detail.Message?.Contains(term, StringComparison.OrdinalIgnoreCase) == true ||
+                detail.Code?.Contains(term, StringComparison.OrdinalIgnoreCase) == true) == true);
+    }
+
+    // Secondary limits and 429 responses carry Retry-After; primary limits carry
+    // only the x-ratelimit-reset epoch, so fall back to it. Null when neither is present.
     private static TimeSpan? GetRetryAfter(ApiException exception)
     {
-        var reset = exception.HttpResponse?.ApiInfo?.RateLimit?.Reset;
-        if (reset is null)
+        if (GetHeader(exception, "Retry-After") is { } retryAfter)
         {
-            return null;
+            using var response = new HttpResponseMessage();
+            response.Headers.TryAddWithoutValidation("Retry-After", retryAfter);
+            if (ProviderHttp.GetRetryAfter(response) is { } delay)
+            {
+                return delay;
+            }
         }
 
-        var delay = reset.Value - DateTimeOffset.UtcNow;
-        return delay > TimeSpan.Zero ? delay : TimeSpan.Zero;
+        if (long.TryParse(
+                GetHeader(exception, "X-RateLimit-Reset"),
+                NumberStyles.None,
+                CultureInfo.InvariantCulture,
+                out var epochSeconds))
+        {
+            var untilReset = DateTimeOffset.FromUnixTimeSeconds(epochSeconds) - DateTimeOffset.UtcNow;
+            return untilReset > TimeSpan.Zero ? untilReset : TimeSpan.Zero;
+        }
+
+        return null;
+    }
+
+    private static string? GetHeader(ApiException exception, string name)
+    {
+        var value = exception.HttpResponse?.Headers
+            .FirstOrDefault(header => string.Equals(header.Key, name, StringComparison.OrdinalIgnoreCase))
+            .Value;
+
+        return string.IsNullOrWhiteSpace(value) ? null : value;
     }
 
     private static string FormatMessage(string operation, string target)

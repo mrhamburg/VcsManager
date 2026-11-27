@@ -10,6 +10,10 @@ namespace VcsManager;
 /// </summary>
 public sealed class RetryLayer : IVcsProviderLayer
 {
+    // A Retry-After above this ceiling is not waited out: the rate limit
+    // exception is rethrown so the caller decides what to do.
+    private static readonly TimeSpan MaxRetryAfter = TimeSpan.FromMinutes(5);
+
     private readonly RetryLayerOptions _options;
 
     /// <summary>
@@ -19,7 +23,17 @@ public sealed class RetryLayer : IVcsProviderLayer
     /// <exception cref="ArgumentOutOfRangeException">One of the options is outside its valid range.</exception>
     public RetryLayer(RetryLayerOptions? options = null)
     {
-        _options = options ?? new RetryLayerOptions();
+        // Copy the values so that later changes to the caller's options object
+        // cannot bypass the validation below.
+        var source = options ?? new RetryLayerOptions();
+        _options = new RetryLayerOptions
+        {
+            MaxAttempts = source.MaxAttempts,
+            BaseDelay = source.BaseDelay,
+            MaxDelay = source.MaxDelay,
+            JitterFactor = source.JitterFactor,
+            RetryPredicate = source.RetryPredicate,
+        };
 
         if (_options.MaxAttempts < 1)
         {
@@ -66,12 +80,12 @@ public sealed class RetryLayer : IVcsProviderLayer
             string operation,
             string? repository,
             int? pullRequestNumber,
-            Func<CancellationToken, Task<T>> call,
+            Func<CancellationToken, Task<T>> providerCall,
             CancellationToken cancellationToken)
         {
             return NonRetryableOperations.Contains(operation)
-                ? call(cancellationToken)
-                : ExecuteWithRetryAsync(call, cancellationToken);
+                ? providerCall(cancellationToken)
+                : ExecuteWithRetryAsync(providerCall, cancellationToken);
         }
 
         private async Task<T> ExecuteWithRetryAsync<T>(
@@ -84,7 +98,7 @@ public sealed class RetryLayer : IVcsProviderLayer
             {
                 try
                 {
-                    return await operation(cancellationToken);
+                    return await operation(cancellationToken).ConfigureAwait(false);
                 }
                 catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
                 {
@@ -93,7 +107,7 @@ public sealed class RetryLayer : IVcsProviderLayer
                 catch (Exception exception) when (attempt < options.MaxAttempts && ShouldRetry(exception))
                 {
                     attempt++;
-                    await Task.Delay(GetDelay(exception, attempt), cancellationToken);
+                    await Task.Delay(GetDelay(exception, attempt), cancellationToken).ConfigureAwait(false);
                 }
             }
         }
@@ -101,6 +115,11 @@ public sealed class RetryLayer : IVcsProviderLayer
         private bool ShouldRetry(Exception exception)
         {
             if (exception is VcsConflictException or VcsUnsupportedOperationException)
+            {
+                return false;
+            }
+
+            if (exception is VcsRateLimitException { RetryAfter: { } retryAfter } && retryAfter > MaxRetryAfter)
             {
                 return false;
             }
@@ -140,7 +159,7 @@ public sealed class RetryLayer : IVcsProviderLayer
                 return retryAfter < TimeSpan.Zero ? TimeSpan.Zero : retryAfter;
             }
 
-            var milliseconds = options.BaseDelay.TotalMilliseconds * Math.Pow(2, attempt - 2);
+            var milliseconds = options.BaseDelay.TotalMilliseconds * Math.Pow(2, Math.Min(attempt - 2, 30));
             milliseconds = Math.Min(milliseconds, options.MaxDelay.TotalMilliseconds);
 
             if (options.JitterFactor > 0)
@@ -151,7 +170,8 @@ public sealed class RetryLayer : IVcsProviderLayer
                     options.MaxDelay.TotalMilliseconds);
             }
 
-            return TimeSpan.FromMilliseconds(milliseconds);
+            // Task.Delay rejects delays above int.MaxValue milliseconds.
+            return TimeSpan.FromMilliseconds(Math.Min(milliseconds, int.MaxValue));
         }
     }
 }

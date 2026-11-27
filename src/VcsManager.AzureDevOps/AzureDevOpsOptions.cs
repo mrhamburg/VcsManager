@@ -13,7 +13,10 @@ public sealed class AzureDevOpsOptions
     /// <summary>
     /// Gets or sets the organization URL, for example
     /// <c>https://dev.azure.com/my-organization</c> or
-    /// <c>https://my-organization.visualstudio.com</c>.
+    /// <c>https://my-organization.visualstudio.com</c>. The URL must not contain
+    /// user information, a query string, or a fragment. HTTP is accepted for
+    /// Azure DevOps Server installations, but it sends the personal access token
+    /// in cleartext, so HTTPS is recommended.
     /// </summary>
     public string? OrganizationUrl { get; set; }
 
@@ -47,6 +50,13 @@ public sealed class AzureDevOpsOptions
         {
             throw new ArgumentException(
                 "The Azure DevOps organization URL must be an absolute HTTP or HTTPS URL.",
+                nameof(OrganizationUrl));
+        }
+
+        if (uri.UserInfo.Length > 0 || uri.Query.Length > 0 || uri.Fragment.Length > 0)
+        {
+            throw new ArgumentException(
+                "The Azure DevOps organization URL must not contain user information, a query string, or a fragment.",
                 nameof(OrganizationUrl));
         }
 

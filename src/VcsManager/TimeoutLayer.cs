@@ -5,7 +5,7 @@ namespace VcsManager;
 /// </summary>
 public sealed class TimeoutLayer : IVcsProviderLayer
 {
-    private readonly TimeoutLayerOptions _options;
+    private readonly TimeSpan _timeout;
 
     /// <summary>
     /// Initializes a new instance of the <see cref="TimeoutLayer"/> class.
@@ -14,9 +14,11 @@ public sealed class TimeoutLayer : IVcsProviderLayer
     /// <exception cref="ArgumentOutOfRangeException">The timeout is not positive.</exception>
     public TimeoutLayer(TimeoutLayerOptions? options = null)
     {
-        _options = options ?? new TimeoutLayerOptions();
+        // Copy the values so that later changes to the caller's options object
+        // cannot bypass the validation below.
+        _timeout = (options ?? new TimeoutLayerOptions()).Timeout;
 
-        if (_options.Timeout <= TimeSpan.Zero)
+        if (_timeout <= TimeSpan.Zero)
         {
             throw new ArgumentOutOfRangeException(nameof(TimeoutLayerOptions.Timeout));
         }
@@ -26,34 +28,47 @@ public sealed class TimeoutLayer : IVcsProviderLayer
     public IVcsProvider Wrap(IVcsProvider inner)
     {
         ArgumentNullException.ThrowIfNull(inner);
-        return new TimeoutProvider(inner, _options);
+        return new TimeoutProvider(inner, _timeout);
     }
 
-    private sealed class TimeoutProvider(IVcsProvider inner, TimeoutLayerOptions options)
+    private sealed class TimeoutProvider(IVcsProvider inner, TimeSpan timeout)
         : VcsProviderDecorator(inner)
     {
         protected override async Task<T> ExecuteAsync<T>(
             string operation,
             string? repository,
             int? pullRequestNumber,
-            Func<CancellationToken, Task<T>> call,
+            Func<CancellationToken, Task<T>> providerCall,
             CancellationToken cancellationToken)
         {
+            // The inner call observes a token that is cancelled on timeout, so an
+            // operation that honors cancellation stops instead of running on.
+            using var timeoutSource = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+            timeoutSource.CancelAfter(timeout);
             Task<T>? task = null;
 
             try
             {
-                task = call(cancellationToken);
+                task = providerCall(timeoutSource.Token);
 
-                // WaitAsync bounds the wait without disposing a linked token source
-                // while the inner operation may still observe that token.
-                return await task.WaitAsync(options.Timeout, cancellationToken);
+                // WaitAsync also bounds the wait for an inner call that ignores its token.
+                return await task.WaitAsync(timeout, cancellationToken).ConfigureAwait(false);
             }
             catch (TimeoutException) when (task is { IsCompleted: false })
             {
-                var message = $"{operation} did not complete within {options.Timeout}.";
-                throw new VcsProviderException(message, new TimeoutException(message), isTransient: true);
+                throw CreateTimeoutException(operation);
             }
+            catch (OperationCanceledException)
+                when (timeoutSource.IsCancellationRequested && !cancellationToken.IsCancellationRequested)
+            {
+                throw CreateTimeoutException(operation);
+            }
+        }
+
+        private VcsProviderException CreateTimeoutException(string operation)
+        {
+            var message = $"{operation} did not complete within {timeout}.";
+            return new VcsProviderException(message, new TimeoutException(message), isTransient: true);
         }
     }
 }

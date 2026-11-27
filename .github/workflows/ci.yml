@@ -34,7 +34,7 @@ jobs:
       uses: actions/cache@v6
       with:
         path: ~/.nuget/packages
-        key: nuget-${{ runner.os }}-${{ hashFiles('**/*.csproj', '**/Directory.Build.props', 'global.json') }}
+        key: nuget-${{ runner.os }}-${{ hashFiles('**/*.csproj', '**/Directory.Build.props', '**/Directory.Packages.props', 'global.json') }}
         restore-keys: |
           nuget-${{ runner.os }}-
 
@@ -133,13 +133,15 @@ jobs:
 
     - name: Run Gitea integration tests
       uses: ./.github/actions/integration-test
+      env:
+        VCS_TEST_TOKEN: ${{ steps.gitea.outputs.token }}
       with:
         config: |
           provider:
             gitea:
               base:
                 url: http://localhost:3000
-              token: "${{ steps.gitea.outputs.token }}"
+              token: "${VCS_TEST_TOKEN}"
               default:
                 owner: ci
 
@@ -158,15 +160,19 @@ jobs:
 
     - name: Run GitHub integration tests
       uses: ./.github/actions/integration-test
+      env:
+        VCS_TEST_TOKEN: ${{ secrets.VCS_GITHUB_TEST_TOKEN }}
+        VCS_TEST_URL: ${{ vars.VCS_GITHUB_TEST_URL }}
+        VCS_TEST_OWNER: ${{ vars.VCS_GITHUB_TEST_OWNER }}
       with:
         config: |
           provider:
             github:
-              token: "${{ secrets.VCS_GITHUB_TEST_TOKEN }}"
+              token: "${VCS_TEST_TOKEN}"
               base:
-                url: "${{ vars.VCS_GITHUB_TEST_URL }}"
+                url: "${VCS_TEST_URL}"
               default:
-                owner: "${{ vars.VCS_GITHUB_TEST_OWNER }}"
+                owner: "${VCS_TEST_OWNER}"
 
   integration-gitlab:
     name: Integration tests (GitLab)${{ vars.HAS_GITLAB_SECRETS != 'true' && ' (not configured)' || '' }}
@@ -183,15 +189,19 @@ jobs:
 
     - name: Run GitLab integration tests
       uses: ./.github/actions/integration-test
+      env:
+        VCS_TEST_TOKEN: ${{ secrets.VCS_GITLAB_TEST_TOKEN }}
+        VCS_TEST_URL: ${{ vars.VCS_GITLAB_TEST_URL }}
+        VCS_TEST_NAMESPACE: ${{ vars.VCS_GITLAB_TEST_NAMESPACE }}
       with:
         config: |
           provider:
             gitlab:
-              token: "${{ secrets.VCS_GITLAB_TEST_TOKEN }}"
+              token: "${VCS_TEST_TOKEN}"
               base:
-                url: "${{ vars.VCS_GITLAB_TEST_URL }}"
+                url: "${VCS_TEST_URL}"
               default:
-                namespace: "${{ vars.VCS_GITLAB_TEST_NAMESPACE }}"
+                namespace: "${VCS_TEST_NAMESPACE}"
 
   integration-azure-devops:
     name: Integration tests (Azure DevOps)${{ vars.HAS_AZURE_DEVOPS_SECRETS != 'true' && ' (not configured)' || '' }}
@@ -208,17 +218,21 @@ jobs:
 
     - name: Run Azure DevOps integration tests
       uses: ./.github/actions/integration-test
+      env:
+        VCS_TEST_ORG_URL: ${{ secrets.VCS_AZURE_DEVOPS_ORG_URL }}
+        VCS_TEST_TOKEN: ${{ secrets.VCS_AZURE_DEVOPS_TOKEN }}
+        VCS_TEST_PROJECT: ${{ vars.VCS_AZURE_DEVOPS_PROJECT }}
       with:
         config: |
           provider:
             azuredevops:
               organization:
-                url: "${{ secrets.VCS_AZURE_DEVOPS_ORG_URL }}"
+                url: "${VCS_TEST_ORG_URL}"
               personal:
                 access:
-                  token: "${{ secrets.VCS_AZURE_DEVOPS_TOKEN }}"
+                  token: "${VCS_TEST_TOKEN}"
               default:
-                project: "${{ vars.VCS_AZURE_DEVOPS_PROJECT }}"
+                project: "${VCS_TEST_PROJECT}"
 
   integration-status:
     name: Integration tests

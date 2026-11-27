@@ -47,12 +47,12 @@ public sealed class GitLabProvider : IVcsProvider
                 await _client.CreateProjectAsync(
                     namespacePath,
                     request with { Name = request.Name.Trim() },
-                    token)),
+                    token).ConfigureAwait(false)),
             exception => GitLabExceptionMapper.MapRepository(
                 exception,
                 "CreateRepository",
                 repository),
-            cancellationToken);
+            cancellationToken).ConfigureAwait(false);
     }
 
     /// <inheritdoc/>
@@ -72,7 +72,7 @@ public sealed class GitLabProvider : IVcsProvider
                 exception,
                 "SeedRepository",
                 resolved),
-            cancellationToken);
+            cancellationToken).ConfigureAwait(false);
     }
 
     /// <inheritdoc/>
@@ -86,7 +86,7 @@ public sealed class GitLabProvider : IVcsProvider
         return await ProviderOperation.ExecuteAsync(
             async token =>
             {
-                var project = await _client.GetProjectAsync(path, token);
+                var project = await _client.GetProjectAsync(path, token).ConfigureAwait(false);
                 if (project.IsDeleted)
                 {
                     throw new RepositoryNotFoundException(
@@ -101,7 +101,7 @@ public sealed class GitLabProvider : IVcsProvider
                 exception,
                 "GetRepository",
                 resolved),
-            cancellationToken);
+            cancellationToken).ConfigureAwait(false);
     }
 
     /// <inheritdoc/>
@@ -125,7 +125,7 @@ public sealed class GitLabProvider : IVcsProvider
                     namespacePath,
                     query,
                     pagination,
-                    token);
+                    token).ConfigureAwait(false);
 
                 return new PagedResult<VcsRepository>
                 {
@@ -140,7 +140,7 @@ public sealed class GitLabProvider : IVcsProvider
                 };
             },
             exception => GitLabExceptionMapper.MapOperation(exception, "ListRepositories"),
-            cancellationToken);
+            cancellationToken).ConfigureAwait(false);
     }
 
     /// <inheritdoc/>
@@ -157,7 +157,7 @@ public sealed class GitLabProvider : IVcsProvider
                 exception,
                 "DeleteRepository",
                 resolved),
-            cancellationToken);
+            cancellationToken).ConfigureAwait(false);
     }
 
     /// <inheritdoc/>
@@ -170,34 +170,18 @@ public sealed class GitLabProvider : IVcsProvider
 
         try
         {
-            var project = await _client.GetProjectAsync(path, cancellationToken);
+            var project = await ProviderOperation.ExecuteAsync(
+                token => _client.GetProjectAsync(path, token),
+                exception => GitLabExceptionMapper.MapRepository(
+                    exception,
+                    "RepositoryExists",
+                    resolved),
+                cancellationToken).ConfigureAwait(false);
             return !project.IsDeleted;
         }
         catch (RepositoryNotFoundException)
         {
             return false;
-        }
-        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
-        {
-            throw;
-        }
-        catch (VcsProviderException)
-        {
-            throw;
-        }
-        catch (Exception exception)
-        {
-            var mapped = GitLabExceptionMapper.MapRepository(
-                exception,
-                "RepositoryExists",
-                resolved);
-
-            if (mapped is RepositoryNotFoundException)
-            {
-                return false;
-            }
-
-            throw mapped;
         }
     }
 
@@ -222,12 +206,12 @@ public sealed class GitLabProvider : IVcsProvider
                         SourceBranch = request.SourceBranch.Trim(),
                         TargetBranch = request.TargetBranch.Trim(),
                     },
-                    token)),
+                    token).ConfigureAwait(false)),
             exception => GitLabExceptionMapper.MapRepository(
                 exception,
                 "CreatePullRequest",
                 resolved),
-            cancellationToken);
+            cancellationToken).ConfigureAwait(false);
     }
 
     /// <inheritdoc/>
@@ -242,13 +226,13 @@ public sealed class GitLabProvider : IVcsProvider
 
         return await ProviderOperation.ExecuteAsync(
             async token => GitLabMapper.ToPullRequest(
-                await _client.GetMergeRequestAsync(path, number, token)),
+                await _client.GetMergeRequestAsync(path, number, token).ConfigureAwait(false)),
             exception => GitLabExceptionMapper.MapPullRequest(
                 exception,
                 "GetPullRequest",
                 resolved,
                 number),
-            cancellationToken);
+            cancellationToken).ConfigureAwait(false);
     }
 
     /// <inheritdoc/>
@@ -270,7 +254,7 @@ public sealed class GitLabProvider : IVcsProvider
                     path,
                     query,
                     pagination,
-                    token);
+                    token).ConfigureAwait(false);
 
                 return new PagedResult<PullRequest>
                 {
@@ -288,7 +272,7 @@ public sealed class GitLabProvider : IVcsProvider
                 exception,
                 "ListPullRequests",
                 resolved),
-            cancellationToken);
+            cancellationToken).ConfigureAwait(false);
     }
 
     /// <inheritdoc/>
@@ -304,31 +288,15 @@ public sealed class GitLabProvider : IVcsProvider
         request ??= new MergePullRequestRequest();
         ValidateMergeMethod(request.Method);
 
-        try
-        {
-            var mergeRequest = await _client.MergeMergeRequestAsync(
-                path,
-                number,
-                request,
-                cancellationToken);
-            return GitLabMapper.ToPullRequest(mergeRequest);
-        }
-        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
-        {
-            throw;
-        }
-        catch (VcsProviderException)
-        {
-            throw;
-        }
-        catch (Exception exception)
-        {
-            throw GitLabExceptionMapper.MapMergePullRequest(
+        return await ProviderOperation.ExecuteAsync(
+            async token => GitLabMapper.ToPullRequest(
+                await _client.MergeMergeRequestAsync(path, number, request, token).ConfigureAwait(false)),
+            exception => GitLabExceptionMapper.MapMergePullRequest(
                 exception,
                 "MergePullRequest",
                 resolved,
-                number);
-        }
+                number),
+            cancellationToken).ConfigureAwait(false);
     }
 
     /// <inheritdoc/>
@@ -341,54 +309,24 @@ public sealed class GitLabProvider : IVcsProvider
         var path = GitLabProjectPath.From(resolved, _options.DefaultNamespace);
         RequestValidation.ValidatePullRequestNumber(number);
 
-        GitLabMergeRequest current;
-        try
-        {
-            current = await _client.GetMergeRequestAsync(path, number, cancellationToken);
-        }
-        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
-        {
-            throw;
-        }
-        catch (VcsProviderException)
-        {
-            throw;
-        }
-        catch (Exception exception)
-        {
-            throw GitLabExceptionMapper.MapPullRequest(
+        return await ProviderOperation.ExecuteAsync(
+            async token =>
+            {
+                var current = await _client.GetMergeRequestAsync(path, number, token).ConfigureAwait(false);
+                if (current.State is PullRequestState.Closed or PullRequestState.Merged)
+                {
+                    return GitLabMapper.ToPullRequest(current);
+                }
+
+                return GitLabMapper.ToPullRequest(
+                    await _client.CloseMergeRequestAsync(path, number, token).ConfigureAwait(false));
+            },
+            exception => GitLabExceptionMapper.MapPullRequest(
                 exception,
                 "ClosePullRequest",
                 resolved,
-                number);
-        }
-
-        if (current.State is PullRequestState.Closed or PullRequestState.Merged)
-        {
-            return GitLabMapper.ToPullRequest(current);
-        }
-
-        try
-        {
-            var closed = await _client.CloseMergeRequestAsync(path, number, cancellationToken);
-            return GitLabMapper.ToPullRequest(closed);
-        }
-        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
-        {
-            throw;
-        }
-        catch (VcsProviderException)
-        {
-            throw;
-        }
-        catch (Exception exception)
-        {
-            throw GitLabExceptionMapper.MapPullRequest(
-                exception,
-                "ClosePullRequest",
-                resolved,
-                number);
-        }
+                number),
+            cancellationToken).ConfigureAwait(false);
     }
 
     /// <inheritdoc/>

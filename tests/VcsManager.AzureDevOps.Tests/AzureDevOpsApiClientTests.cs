@@ -39,7 +39,7 @@ public sealed class AzureDevOpsApiClientTests
 
         Assert.Empty(page.Items);
         Assert.False(page.HasNextPage);
-        Assert.Null(page.TotalCount);
+        Assert.Equal(1, page.TotalCount);
 
         var uri = Assert.IsType<Uri>(handler.RequestUri);
         Assert.Equal(
@@ -65,6 +65,173 @@ public sealed class AzureDevOpsApiClientTests
         var repository = Assert.Single(page.Items);
         Assert.Equal("test-project", repository.Project);
         Assert.Equal("test-organization", repository.Organization);
+    }
+
+    [Fact]
+    public async Task ListRepositories_FiltersBeforePaging()
+    {
+        var handler = new StubHttpMessageHandler(RepositoriesJson(6, index => index % 2 == 0 ? "alpha" : "beta"));
+        await using var client = CreateClient(handler);
+
+        var first = await client.ListRepositoriesAsync(
+            project: null,
+            new RepositoryQuery { NameContains = "ALPHA" },
+            new PaginationOptions { Page = 1, PageSize = 2 },
+            CancellationToken.None);
+        var second = await client.ListRepositoriesAsync(
+            project: null,
+            new RepositoryQuery { NameContains = "ALPHA" },
+            new PaginationOptions { Page = 2, PageSize = 2 },
+            CancellationToken.None);
+
+        Assert.Equal(["alpha-2", "alpha-4"], first.Items.Select(item => item.Name));
+        Assert.True(first.HasNextPage);
+        Assert.Equal(3, first.TotalCount);
+        Assert.Equal(["alpha-6"], second.Items.Select(item => item.Name));
+        Assert.False(second.HasNextPage);
+        Assert.Equal(3, second.TotalCount);
+    }
+
+    [Fact]
+    public async Task ListRepositories_WhenPageFillsExactlyAtTheEnd_HasNoNextPage()
+    {
+        var handler = new StubHttpMessageHandler(RepositoriesJson(4, _ => "repository"));
+        await using var client = CreateClient(handler);
+
+        var page = await client.ListRepositoriesAsync(
+            project: null,
+            new RepositoryQuery(),
+            new PaginationOptions { Page = 2, PageSize = 2 },
+            CancellationToken.None);
+
+        Assert.Equal(2, page.Items.Count);
+        Assert.False(page.HasNextPage);
+    }
+
+    [Theory]
+    [InlineData(VcsVisibility.Public)]
+    [InlineData(VcsVisibility.Internal)]
+    public async Task ListRepositories_WithNonPrivateVisibility_ReturnsEmptyExactPage(
+        VcsVisibility visibility)
+    {
+        var handler = new StubHttpMessageHandler(RepositoriesJson(3, _ => "repository"));
+        await using var client = CreateClient(handler);
+
+        var page = await client.ListRepositoriesAsync(
+            project: null,
+            new RepositoryQuery { Visibility = visibility },
+            new PaginationOptions(),
+            CancellationToken.None);
+
+        Assert.Empty(page.Items);
+        Assert.False(page.HasNextPage);
+        Assert.Equal(0, page.TotalCount);
+    }
+
+    [Theory]
+    [InlineData(".")]
+    [InlineData("..")]
+    public async Task ListRepositories_WithDotProject_ThrowsArgumentExceptionWithoutRequest(
+        string project)
+    {
+        var handler = new StubHttpMessageHandler(RepositoryJson);
+        await using var client = CreateClient(handler);
+
+        await Assert.ThrowsAsync<ArgumentException>(
+            () => client.ListRepositoriesAsync(
+                project,
+                new RepositoryQuery(),
+                new PaginationOptions(),
+                CancellationToken.None));
+
+        Assert.Null(handler.RequestUri);
+    }
+
+    [Fact]
+    public async Task ListRepositories_EscapesSpacesAndSlashesInProject()
+    {
+        var handler = new StubHttpMessageHandler(RepositoryJson);
+        await using var client = CreateClient(handler);
+
+        await client.ListRepositoriesAsync(
+            "My Project/Sub",
+            new RepositoryQuery(),
+            new PaginationOptions(),
+            CancellationToken.None);
+
+        Assert.Contains(
+            "/My%20Project%2FSub/_apis/git/repositories",
+            Assert.IsType<Uri>(handler.RequestUri).AbsoluteUri,
+            StringComparison.Ordinal);
+    }
+
+    [Theory]
+    [InlineData("..", "test-repository")]
+    [InlineData("test-project", ".")]
+    public async Task SeedRepository_WithDotSegment_ThrowsArgumentExceptionWithoutRequest(
+        string project,
+        string name)
+    {
+        var handler = new SeedHandler(_ => SeedHandler.Json("{}"));
+        await using var client = CreateClient(handler);
+
+        await Assert.ThrowsAsync<ArgumentException>(
+            () => client.SeedRepositoryAsync(
+                project,
+                name,
+                new SeedRepositoryRequest { Branch = "main", Files = [] },
+                CancellationToken.None));
+
+        Assert.Empty(handler.Requests);
+    }
+
+    [Theory]
+    [InlineData("main", "refs/heads/main")]
+    [InlineData("refs/heads/main", "refs/heads/main")]
+    public async Task SeedRepository_DoesNotDoubleTheBranchRefPrefix(string branch, string expected)
+    {
+        string? pushBody = null;
+        var handler = new SeedHandler(request =>
+        {
+            if (request.Method == HttpMethod.Get)
+            {
+                return SeedHandler.Json("""{ "count": 0, "value": [] }""");
+            }
+
+            pushBody = new StreamReader(request.Content!.ReadAsStream()).ReadToEnd();
+            return SeedHandler.Json("{}", HttpStatusCode.Created);
+        });
+        await using var client = CreateClient(handler);
+
+        await client.SeedRepositoryAsync(
+            TestData.Project,
+            "test-repository",
+            new SeedRepositoryRequest { Branch = branch, Files = [] },
+            CancellationToken.None);
+
+        Assert.NotNull(pushBody);
+        using var json = JsonDocument.Parse(pushBody);
+        Assert.Equal(
+            expected,
+            json.RootElement.GetProperty("refUpdates")[0].GetProperty("name").GetString());
+    }
+
+    [Fact]
+    public async Task ListRepositories_WhenErrorBodyIsLarge_TruncatesStoredBody()
+    {
+        var handler = new StubHttpMessageHandler(
+            new string('x', 50_000),
+            HttpStatusCode.InternalServerError);
+        await using var client = CreateClient(handler);
+
+        var exception = await Assert.ThrowsAsync<AzureDevOpsApiException>(
+            () => client.ListRepositoriesAsync(
+                project: null,
+                new RepositoryQuery(),
+                new PaginationOptions(),
+                CancellationToken.None));
+
+        Assert.Equal(4096, exception.ResponseBody.Length);
     }
 
     [Fact]
@@ -417,7 +584,7 @@ public sealed class AzureDevOpsApiClientTests
         Assert.Single(handler.Requests);
     }
 
-    private static string RepositoriesJson(int count)
+    private static string RepositoriesJson(int count, Func<int, string>? namePrefix = null)
     {
         var items = string.Join(
             ",",
@@ -425,7 +592,7 @@ public sealed class AzureDevOpsApiClientTests
                 $$"""
                 {
                   "id": "11111111-1111-1111-1111-11111111111{{index}}",
-                  "name": "repository-{{index}}",
+                  "name": "{{(namePrefix?.Invoke(index) ?? "repository")}}-{{index}}",
                   "webUrl": "https://dev.azure.com/test-organization/test-project/_git/repository-{{index}}",
                   "project": { "id": "33333333-3333-3333-3333-333333333333", "name": "test-project" }
                 }

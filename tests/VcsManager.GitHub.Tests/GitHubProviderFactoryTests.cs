@@ -140,6 +140,23 @@ public sealed class GitHubProviderFactoryTests
         Assert.Contains("token", exception.Message, StringComparison.OrdinalIgnoreCase);
     }
 
+    [Theory]
+    [InlineData("https://user:secret@github.example.com")]
+    [InlineData("https://github.example.com?token=abc")]
+    [InlineData("https://github.example.com/#fragment")]
+    public void Create_WithUserInfoQueryOrFragmentInBaseUrl_ThrowsArgumentException(string baseUrl)
+    {
+        var factory = new GitHubProviderFactory();
+
+        var exception = Assert.Throws<ArgumentException>(() => factory.Create(new Dictionary<string, string>
+        {
+            ["token"] = "test-token",
+            ["base.url"] = baseUrl,
+        }));
+
+        Assert.DoesNotContain("secret", exception.Message, StringComparison.Ordinal);
+    }
+
     [Fact]
     public void Create_WithToken_ReturnsGitHubProvider()
     {

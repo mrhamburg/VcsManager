@@ -33,17 +33,17 @@ public abstract class VcsProviderDecorator : IVcsProvider
     /// <param name="operation">The operation name.</param>
     /// <param name="repository">The repository display name, when applicable.</param>
     /// <param name="pullRequestNumber">The pull request number, when applicable.</param>
-    /// <param name="call">The inner provider call.</param>
+    /// <param name="providerCall">The inner provider call.</param>
     /// <param name="cancellationToken">A token that can cancel the operation.</param>
     /// <returns>The operation result.</returns>
     protected virtual Task<T> ExecuteAsync<T>(
         string operation,
         string? repository,
         int? pullRequestNumber,
-        Func<CancellationToken, Task<T>> call,
+        Func<CancellationToken, Task<T>> providerCall,
         CancellationToken cancellationToken)
     {
-        return call(cancellationToken);
+        return providerCall(cancellationToken);
     }
 
     /// <summary>
@@ -52,14 +52,14 @@ public abstract class VcsProviderDecorator : IVcsProvider
     /// <param name="operation">The operation name.</param>
     /// <param name="repository">The repository display name, when applicable.</param>
     /// <param name="pullRequestNumber">The pull request number, when applicable.</param>
-    /// <param name="call">The inner provider call.</param>
+    /// <param name="providerCall">The inner provider call.</param>
     /// <param name="cancellationToken">A token that can cancel the operation.</param>
     /// <returns>A task that completes when the operation completes.</returns>
     protected virtual async Task ExecuteAsync(
         string operation,
         string? repository,
         int? pullRequestNumber,
-        Func<CancellationToken, Task> call,
+        Func<CancellationToken, Task> providerCall,
         CancellationToken cancellationToken)
     {
         await ExecuteAsync<object?>(
@@ -68,10 +68,10 @@ public abstract class VcsProviderDecorator : IVcsProvider
             pullRequestNumber,
             async token =>
             {
-                await call(token);
+                await providerCall(token).ConfigureAwait(false);
                 return null;
             },
-            cancellationToken);
+            cancellationToken).ConfigureAwait(false);
     }
 
     /// <inheritdoc/>
@@ -241,6 +241,7 @@ public abstract class VcsProviderDecorator : IVcsProvider
     /// <inheritdoc/>
     public virtual ValueTask DisposeAsync()
     {
+        GC.SuppressFinalize(this);
         return Inner.DisposeAsync();
     }
 }

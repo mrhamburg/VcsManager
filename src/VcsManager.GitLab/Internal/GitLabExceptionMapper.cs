@@ -41,7 +41,11 @@ internal static class GitLabExceptionMapper
         RepositoryRef repository,
         int iid)
     {
-        if (exception is GitLabApiException { StatusCode: HttpStatusCode.MethodNotAllowed or HttpStatusCode.NotAcceptable } api)
+        // 405, 406, and 422 all mean the merge request cannot be merged in its current state.
+        if (exception is GitLabApiException
+            {
+                StatusCode: HttpStatusCode.MethodNotAllowed or HttpStatusCode.NotAcceptable or HttpStatusCode.UnprocessableEntity
+            } api)
         {
             return new VcsConflictException(
                 FormatMessage(operation, $"merge request !{iid} in repository '{FormatRepositoryName(repository)}'"),
@@ -116,7 +120,10 @@ internal static class GitLabExceptionMapper
                 operation,
                 exception),
             HttpStatusCode.Conflict => new VcsConflictException(message, exception),
-            HttpStatusCode.UnprocessableEntity => new VcsConflictException(message, exception),
+            HttpStatusCode.UnprocessableEntity when IsConflict(exception.ResponseBody) => new VcsConflictException(
+                message,
+                exception),
+            HttpStatusCode.UnprocessableEntity => new VcsProviderException(message, exception),
             HttpStatusCode.NotAcceptable => new VcsConflictException(message, exception),
             HttpStatusCode.TooManyRequests => new VcsRateLimitException(
                 message,

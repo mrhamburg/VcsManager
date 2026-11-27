@@ -42,10 +42,10 @@ See [ADR-0001](../adr/0001-repository-addressing.md) for validation rules.
 
 | Provider | Status | Notes |
 | --- | --- | --- |
-| GitHub | Supported | `Owner` selects an organization; when absent, `DefaultOwner` or the authenticated user is used. `Project` is unsupported. Public, private, and (GitHub Enterprise only) internal visibility are mapped. `InitializeWithReadme` creates an initial commit. `DefaultBranch` is applied after creation when the repository already has a branch. Use `SeedRepositoryAsync` with `InitializeWithReadme = false` for template content. |
+| GitHub | Supported | `Owner` selects the authenticated user's personal account when it equals the token's login, otherwise an organization; when absent, `DefaultOwner` or the authenticated user is used. `Project` is unsupported. Public, private, and (GitHub Enterprise only) internal visibility are mapped. `InitializeWithReadme` creates an initial commit. `DefaultBranch` is applied after creation when the repository already has a branch. Use `SeedRepositoryAsync` with `InitializeWithReadme = false` for template content. |
 | GitLab | Supported | `Owner` is required. Nested subgroups use `Project`. Public, internal, and private visibility are mapped. `InitializeWithReadme` creates an initial commit. Use `SeedRepositoryAsync` with `InitializeWithReadme = false` for template content. |
-| Azure DevOps | Conditional | The team project must already exist and is resolved from `Project` or `DefaultProject`. The organization defaults to `OrganizationUrl`. The repository is created empty; `InitializeWithReadme` is unsupported and returns a validation error, and `DefaultBranch` is ignored. Use `SeedRepositoryAsync` to create the first commit. The token needs project administration rights for policies that require them. |
-| Gitea | Supported | `Owner` is a user or organization and defaults to `DefaultOwner`. Organization repositories use the organization endpoint; user repositories are created under the token account. Public and private visibility are mapped; `Internal` is rejected. `InitializeWithReadme` creates an initial commit. Use `SeedRepositoryAsync` with `InitializeWithReadme = false` for template content. `Project` is unsupported. |
+| Azure DevOps | Conditional | The team project must already exist and is resolved from `Project` or `DefaultProject`. The organization defaults to `OrganizationUrl`. The repository is created empty; `InitializeWithReadme` is unsupported and returns a validation error, and `DefaultBranch` is ignored. `Visibility` `Public` or `Internal` returns `VcsUnsupportedOperationException` and `Description` is ignored. Use `SeedRepositoryAsync` to create the first commit. The token needs project administration rights for policies that require them. |
+| Gitea | Supported | `Owner` is a user or organization and defaults to `DefaultOwner`. An `Owner` equal to the token user creates the repository with `user/repos`; any other owner uses `orgs/{owner}/repos`. Public and private visibility are mapped; `Internal` is rejected. `InitializeWithReadme` creates an initial commit. Use `SeedRepositoryAsync` with `InitializeWithReadme = false` for template content. `Project` is unsupported. |
 
 ### Seed repository
 
@@ -78,8 +78,8 @@ usually returns not found. Callers handle the not-found error explicitly.
 | --- | --- | --- |
 | GitHub | Supported | Lists repositories for `Owner` (organization) or all repositories visible to the token when `Owner` is absent. Archived repositories are included only when requested. |
 | GitLab | Supported | Lists projects in `Owner` (group), optionally in the subgroup `Project`, or all projects visible to the token. `IncludeArchived` maps to the project `archived` filter. |
-| Azure DevOps | Conditional | Lists one team project from `Project` or `DefaultProject`; without either, it uses the organization-level REST listing for the configured organization. `NameContains` and `Visibility` apply to the returned page. Azure DevOps has no repository archive concept, so `IncludeArchived` has no effect and repositories report `Private`. `TotalCount` is `null`. |
-| Gitea | Supported | Organization owners use `/orgs/{owner}/repos`; user owners resolve the user ID and use `/repos/search?uid={id}`; no owner uses `/repos/search`. Archived repositories are excluded unless requested. `NameContains` maps to `q` where supported. `Internal` visibility is rejected. The page size is capped at 50. |
+| Azure DevOps | Conditional | Lists one team project from `Project` or `DefaultProject`; without either, it uses the organization-level REST listing for the configured organization. `NameContains` and `Visibility` apply before paging, so `TotalCount` is exact. Azure DevOps has no repository archive concept, so `IncludeArchived` has no effect and repositories report `Private`. `TotalCount` is `null`. |
+| Gitea | Supported | Owners resolve the user or organization ID and use `/repos/search?uid={id}&exclusive=true`; no owner uses `/repos/search`. `q`, `archived`, and `is_private` are applied server-side. Archived repositories are excluded unless requested. `NameContains` maps to `q` where supported. `Internal` visibility is rejected. The page size is capped at 50. |
 
 All listings are bounded by token permissions. See
 [ADR-0006](../adr/0006-repository-list-scope.md).
@@ -100,7 +100,9 @@ All listings are bounded by token permissions. See
 | GitHub | Conditional | The repository must allow the requested `merge`, `squash`, or `rebase` method. Branch protection, required checks, and merge queue rules can reject the merge. |
 | GitLab | Conditional | The project `merge_method` and squash settings control the outcome of `Merge` and `Squash`. `Rebase` is rejected in v1 because the provider cannot verify the project settings per call. Conflicts and failed pipelines can block the merge. |
 | Azure DevOps | Conditional | Completion reads the pull request, sends `lastMergeSourceCommit`, and uses `noFastForward`, `squash`, or `rebase`. Branch policies, required reviewers, and build validation can block completion. Reviewer votes are separate from completion and never merge a pull request. |
-| Gitea | Conditional | `Merge`, `Squash`, and `Rebase` map to `do = merge`, `squash`, and `rebase`. Repository settings `allow_merge_commits`, `allow_squash_merge`, `allow_rebase`, and `allow_rebase_explicit` control success. A disabled style, conflict, archived repository, or invalid transition returns `VcsConflictException`. Reviews are not part of v1. |
+| Gitea | Conditional | `Merge`, `Squash`, and `Rebase` map to `do = merge`, `squash`, and `rebase`. Repository settings `allow_merge_commits`, `allow_squash_merge`, `allow_rebase`, and `allow_rebase_explicit` control success. A disabled style (HTTP 405) returns `VcsUnsupportedOperationException`. A conflict, archived repository, or invalid transition returns `VcsConflictException`. Reviews are not part of v1. |
+
+Merging a pull request that is already merged or closed throws `VcsConflictException` on all four providers. Only close is idempotent (ADR-0008).
 
 ### Close pull request
 

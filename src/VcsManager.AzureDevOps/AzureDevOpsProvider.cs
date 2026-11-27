@@ -40,21 +40,21 @@ public sealed class AzureDevOpsProvider : IVcsProvider
 
         var owner = ResolveOwner(request.Owner);
         var project = ResolveProject(request.Project);
-        var name = request.Name.Trim();
+        var name = AzureDevOpsApiClient.RequireSegment(request.Name, nameof(request));
 
         return await ProviderOperation.ExecuteAsync(
             async token => AzureDevOpsMapper.ToRepository(
                 await _client.CreateRepositoryAsync(
                     project,
                     request with { Name = name },
-                    token)),
+                    token).ConfigureAwait(false)),
             exception => AzureDevOpsExceptionMapper.MapRepository(
                 exception,
                 "CreateRepository",
                 owner,
                 project,
                 name),
-            cancellationToken);
+            cancellationToken).ConfigureAwait(false);
     }
 
     /// <inheritdoc/>
@@ -75,7 +75,7 @@ public sealed class AzureDevOpsProvider : IVcsProvider
                 owner,
                 project,
                 name),
-            cancellationToken);
+            cancellationToken).ConfigureAwait(false);
     }
 
     /// <inheritdoc/>
@@ -87,14 +87,14 @@ public sealed class AzureDevOpsProvider : IVcsProvider
 
         return await ProviderOperation.ExecuteAsync(
             async token => AzureDevOpsMapper.ToRepository(
-                await _client.GetRepositoryAsync(project, name, token)),
+                await _client.GetRepositoryAsync(project, name, token).ConfigureAwait(false)),
             exception => AzureDevOpsExceptionMapper.MapRepository(
                 exception,
                 "GetRepository",
                 owner,
                 project,
                 name),
-            cancellationToken);
+            cancellationToken).ConfigureAwait(false);
     }
 
     /// <inheritdoc/>
@@ -119,12 +119,11 @@ public sealed class AzureDevOpsProvider : IVcsProvider
                     project,
                     query,
                     pagination,
-                    token);
+                    token).ConfigureAwait(false);
 
                 return new PagedResult<VcsRepository>
                 {
                     Items = page.Items
-                        .Where(repository => MatchesRepositoryQuery(repository, query))
                         .Select(AzureDevOpsMapper.ToRepository)
                         .ToArray(),
                     Page = pagination.Page,
@@ -134,7 +133,7 @@ public sealed class AzureDevOpsProvider : IVcsProvider
                 };
             },
             exception => AzureDevOpsExceptionMapper.MapOperation(exception, "ListRepositories"),
-            cancellationToken);
+            cancellationToken).ConfigureAwait(false);
     }
 
     /// <inheritdoc/>
@@ -152,7 +151,7 @@ public sealed class AzureDevOpsProvider : IVcsProvider
                 owner,
                 project,
                 name),
-            cancellationToken);
+            cancellationToken).ConfigureAwait(false);
     }
 
     /// <inheritdoc/>
@@ -164,36 +163,23 @@ public sealed class AzureDevOpsProvider : IVcsProvider
 
         try
         {
-            await _client.GetRepositoryAsync(project, name, cancellationToken);
-            return true;
+            return await ProviderOperation.ExecuteAsync(
+                async token =>
+                {
+                    await _client.GetRepositoryAsync(project, name, token).ConfigureAwait(false);
+                    return true;
+                },
+                exception => AzureDevOpsExceptionMapper.MapRepository(
+                    exception,
+                    "RepositoryExists",
+                    owner,
+                    project,
+                    name),
+                cancellationToken).ConfigureAwait(false);
         }
         catch (RepositoryNotFoundException)
         {
             return false;
-        }
-        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
-        {
-            throw;
-        }
-        catch (VcsProviderException)
-        {
-            throw;
-        }
-        catch (Exception exception)
-        {
-            var mapped = AzureDevOpsExceptionMapper.MapRepository(
-                exception,
-                "RepositoryExists",
-                owner,
-                project,
-                name);
-
-            if (mapped is RepositoryNotFoundException)
-            {
-                return false;
-            }
-
-            throw mapped;
         }
     }
 
@@ -210,14 +196,14 @@ public sealed class AzureDevOpsProvider : IVcsProvider
 
         return await ProviderOperation.ExecuteAsync(
             async token => AzureDevOpsMapper.ToPullRequest(
-                await _client.CreatePullRequestAsync(project, name, request, token)),
+                await _client.CreatePullRequestAsync(project, name, request, token).ConfigureAwait(false)),
             exception => AzureDevOpsExceptionMapper.MapRepository(
                 exception,
                 "CreatePullRequest",
                 owner,
                 project,
                 name),
-            cancellationToken);
+            cancellationToken).ConfigureAwait(false);
     }
 
     /// <inheritdoc/>
@@ -232,13 +218,13 @@ public sealed class AzureDevOpsProvider : IVcsProvider
 
         return await ProviderOperation.ExecuteAsync(
             async token => AzureDevOpsMapper.ToPullRequest(
-                await _client.GetPullRequestAsync(project, name, number, token)),
+                await _client.GetPullRequestAsync(project, name, number, token).ConfigureAwait(false)),
             exception => AzureDevOpsExceptionMapper.MapPullRequest(
                 exception,
                 "GetPullRequest",
                 resolved,
                 number),
-            cancellationToken);
+            cancellationToken).ConfigureAwait(false);
     }
 
     /// <inheritdoc/>
@@ -260,7 +246,7 @@ public sealed class AzureDevOpsProvider : IVcsProvider
                     name,
                     query,
                     pagination,
-                    token);
+                    token).ConfigureAwait(false);
 
                 return new PagedResult<PullRequest>
                 {
@@ -280,7 +266,7 @@ public sealed class AzureDevOpsProvider : IVcsProvider
                 owner,
                 project,
                 name),
-            cancellationToken);
+            cancellationToken).ConfigureAwait(false);
     }
 
     /// <inheritdoc/>
@@ -296,27 +282,14 @@ public sealed class AzureDevOpsProvider : IVcsProvider
         RequestValidation.ValidateMergeMethod(request.Method);
         var resolved = RepositoryRefOf(owner, project, name);
 
-        AzureDevOpsPullRequest current;
-        try
-        {
-            current = await _client.GetPullRequestAsync(project, name, number, cancellationToken);
-        }
-        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
-        {
-            throw;
-        }
-        catch (VcsProviderException)
-        {
-            throw;
-        }
-        catch (Exception exception)
-        {
-            throw AzureDevOpsExceptionMapper.MapPullRequest(
+        var current = await ProviderOperation.ExecuteAsync(
+            token => _client.GetPullRequestAsync(project, name, number, token),
+            exception => AzureDevOpsExceptionMapper.MapPullRequest(
                 exception,
                 "MergePullRequest",
                 resolved,
-                number);
-        }
+                number),
+            cancellationToken).ConfigureAwait(false);
 
         if (current.State is PullRequestState.Merged or PullRequestState.Closed)
         {
@@ -330,34 +303,21 @@ public sealed class AzureDevOpsProvider : IVcsProvider
                 $"Pull request #{number} in repository '{resolved.Name}' has no source commit to complete.");
         }
 
-        try
-        {
-            var merged = await _client.CompletePullRequestAsync(
-                project,
-                name,
-                number,
-                current.SourceCommitId,
-                request,
-                cancellationToken);
-
-            return AzureDevOpsMapper.ToPullRequest(merged);
-        }
-        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
-        {
-            throw;
-        }
-        catch (VcsProviderException)
-        {
-            throw;
-        }
-        catch (Exception exception)
-        {
-            throw AzureDevOpsExceptionMapper.MapMergePullRequest(
+        return await ProviderOperation.ExecuteAsync(
+            async token => AzureDevOpsMapper.ToPullRequest(
+                await _client.CompletePullRequestAsync(
+                    project,
+                    name,
+                    number,
+                    current.SourceCommitId,
+                    request,
+                    token).ConfigureAwait(false)),
+            exception => AzureDevOpsExceptionMapper.MapMergePullRequest(
                 exception,
                 "MergePullRequest",
                 resolved,
-                number);
-        }
+                number),
+            cancellationToken).ConfigureAwait(false);
     }
 
     /// <inheritdoc/>
@@ -370,59 +330,29 @@ public sealed class AzureDevOpsProvider : IVcsProvider
         RequestValidation.ValidatePullRequestNumber(number);
         var resolved = RepositoryRefOf(owner, project, name);
 
-        AzureDevOpsPullRequest current;
-        try
-        {
-            current = await _client.GetPullRequestAsync(project, name, number, cancellationToken);
-        }
-        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
-        {
-            throw;
-        }
-        catch (VcsProviderException)
-        {
-            throw;
-        }
-        catch (Exception exception)
-        {
-            throw AzureDevOpsExceptionMapper.MapPullRequest(
+        var current = await ProviderOperation.ExecuteAsync(
+            token => _client.GetPullRequestAsync(project, name, number, token),
+            exception => AzureDevOpsExceptionMapper.MapPullRequest(
                 exception,
                 "ClosePullRequest",
                 resolved,
-                number);
-        }
+                number),
+            cancellationToken).ConfigureAwait(false);
 
         if (current.State is PullRequestState.Closed or PullRequestState.Merged)
         {
             return AzureDevOpsMapper.ToPullRequest(current);
         }
 
-        try
-        {
-            var closed = await _client.AbandonPullRequestAsync(
-                project,
-                name,
-                number,
-                cancellationToken);
-
-            return AzureDevOpsMapper.ToPullRequest(closed);
-        }
-        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
-        {
-            throw;
-        }
-        catch (VcsProviderException)
-        {
-            throw;
-        }
-        catch (Exception exception)
-        {
-            throw AzureDevOpsExceptionMapper.MapPullRequest(
+        return await ProviderOperation.ExecuteAsync(
+            async token => AzureDevOpsMapper.ToPullRequest(
+                await _client.AbandonPullRequestAsync(project, name, number, token).ConfigureAwait(false)),
+            exception => AzureDevOpsExceptionMapper.MapPullRequest(
                 exception,
                 "ClosePullRequest",
                 resolved,
-                number);
-        }
+                number),
+            cancellationToken).ConfigureAwait(false);
     }
 
     /// <inheritdoc/>
@@ -442,7 +372,7 @@ public sealed class AzureDevOpsProvider : IVcsProvider
                 nameof(project));
         }
 
-        return resolved.Trim();
+        return AzureDevOpsApiClient.RequireSegment(resolved, nameof(project));
     }
 
     private string ResolveOwner(string? owner)
@@ -466,7 +396,9 @@ public sealed class AzureDevOpsProvider : IVcsProvider
 
         var owner = ResolveOwner(repository.Owner);
         var project = ResolveProject(repository.Project);
-        var name = RequestValidation.RequireValue(repository.Name, "A repository name is required.", nameof(repository));
+        var name = AzureDevOpsApiClient.RequireSegment(
+            RequestValidation.RequireValue(repository.Name, "A repository name is required.", nameof(repository)),
+            nameof(repository));
 
         return (owner, project, name);
     }
@@ -475,25 +407,21 @@ public sealed class AzureDevOpsProvider : IVcsProvider
     {
         RequestValidation.RequireValue(request.Name, "A repository name is required.", nameof(request));
 
+        // Azure DevOps repositories are private to the project, so a public or
+        // internal repository cannot be created.
+        if (request.Visibility != VcsVisibility.Private)
+        {
+            throw new VcsUnsupportedOperationException(
+                VcsProviderNames.AzureDevOps,
+                $"CreateRepository with {request.Visibility} visibility");
+        }
+
         if (request.InitializeWithReadme)
         {
             throw new VcsUnsupportedOperationException(
                 VcsProviderNames.AzureDevOps,
                 "CreateRepository with InitializeWithReadme");
         }
-    }
-
-    private static bool MatchesRepositoryQuery(
-        AzureDevOpsRepository repository,
-        RepositoryQuery query)
-    {
-        if (query.Visibility is { } visibility && visibility != VcsVisibility.Private)
-        {
-            return false;
-        }
-
-        return string.IsNullOrWhiteSpace(query.NameContains) ||
-            repository.Name.Contains(query.NameContains, StringComparison.OrdinalIgnoreCase);
     }
 
     private static void ValidateCreatePullRequestRequest(CreatePullRequestRequest request)

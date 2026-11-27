@@ -207,23 +207,23 @@ public sealed class GiteaApiClientTests
     }
 
     [Fact]
-    public async Task ListRepositories_ForOrganization_UsesOrganizationEndpoint()
+    public async Task ListRepositories_ForOrganization_SearchesOwnedRepositoriesWithFilters()
     {
         var handler = new StubGiteaHandler();
         handler.Map("/api/v1/orgs/test-owner", """{"id": 10, "username": "test-owner"}""");
         handler.Map(
-            "/api/v1/orgs/test-owner/repos",
-            $"[{RepositoryJson}]",
+            "/api/v1/repos/search",
+            $$"""{"ok": true, "data": [{{RepositoryJson}}]}""",
             headers:
             [
-                ("Link", "<https://gitea.example.com/api/v1/orgs/test-owner/repos?page=2&limit=50>; rel=\"next\""),
+                ("Link", "<https://gitea.example.com/api/v1/repos/search?page=2&limit=50>; rel=\"next\""),
                 ("X-Total-Count", "60"),
             ]);
         await using var client = CreateClient(handler);
 
         var page = await client.ListRepositoriesAsync(
             "test-owner",
-            new RepositoryQuery(),
+            new RepositoryQuery { NameContains = "repo", Visibility = VcsVisibility.Private },
             new PaginationOptions { PageSize = 100 },
             CancellationToken.None);
 
@@ -231,9 +231,17 @@ public sealed class GiteaApiClientTests
         Assert.True(page.HasNextPage);
         Assert.Equal(60, page.TotalCount);
         Assert.Equal("/api/v1/orgs/test-owner", handler.Requests[0].AbsolutePath);
-        Assert.Equal("/api/v1/orgs/test-owner/repos", handler.Requests[1].AbsolutePath);
-        Assert.Contains("limit=50", handler.Requests[1].Query, StringComparison.Ordinal);
-        Assert.Contains("page=1", handler.Requests[1].Query, StringComparison.Ordinal);
+
+        var search = handler.Requests[1];
+        Assert.Equal("/api/v1/repos/search", search.AbsolutePath);
+        Assert.Contains("uid=10", search.Query, StringComparison.Ordinal);
+        Assert.Contains("exclusive=true", search.Query, StringComparison.Ordinal);
+        Assert.Contains("q=repo", search.Query, StringComparison.Ordinal);
+        Assert.Contains("includeDesc=false", search.Query, StringComparison.Ordinal);
+        Assert.Contains("is_private=true", search.Query, StringComparison.Ordinal);
+        Assert.Contains("archived=false", search.Query, StringComparison.Ordinal);
+        Assert.Contains("limit=50", search.Query, StringComparison.Ordinal);
+        Assert.Contains("page=1", search.Query, StringComparison.Ordinal);
     }
 
     [Fact]
@@ -262,6 +270,7 @@ public sealed class GiteaApiClientTests
         var searchRequest = handler.Requests[2];
         Assert.Equal("/api/v1/repos/search", searchRequest.AbsolutePath);
         Assert.Contains("uid=5", searchRequest.Query, StringComparison.Ordinal);
+        Assert.Contains("exclusive=true", searchRequest.Query, StringComparison.Ordinal);
         Assert.Contains("q=repo", searchRequest.Query, StringComparison.Ordinal);
         Assert.Contains("is_private=true", searchRequest.Query, StringComparison.Ordinal);
         Assert.Contains("archived=false", searchRequest.Query, StringComparison.Ordinal);
@@ -288,6 +297,8 @@ public sealed class GiteaApiClientTests
         Assert.Contains("is_private=false", handler.Requests[0].Query, StringComparison.Ordinal);
         Assert.DoesNotContain("archived=", handler.Requests[0].Query, StringComparison.Ordinal);
         Assert.Contains("limit=5", handler.Requests[0].Query, StringComparison.Ordinal);
+        Assert.DoesNotContain("uid=", handler.Requests[0].Query, StringComparison.Ordinal);
+        Assert.DoesNotContain("exclusive=", handler.Requests[0].Query, StringComparison.Ordinal);
     }
 
 
@@ -384,18 +395,18 @@ public sealed class GiteaApiClientTests
         Assert.Single(handler.Requests);
     }
 
-    [Fact]
-    public async Task CreateRepository_ForAuthenticatedUser_PostsToUserRepositories()
+    [Theory]
+    [InlineData("test-owner")]
+    [InlineData("Test-Owner")]
+    public async Task CreateRepository_ForAuthenticatedUser_PostsToUserRepositories(string owner)
     {
         var handler = new StubGiteaHandler();
-        handler.Map("/api/v1/orgs/test-owner", "{}", HttpStatusCode.NotFound);
-        handler.Map("/api/v1/users/test-owner", """{"id": 5, "login": "test-owner"}""");
         handler.Map("/api/v1/user", """{"id": 5, "login": "test-owner"}""");
         handler.Map("/api/v1/user/repos", RepositoryJson);
         await using var client = CreateClient(handler);
 
         var repository = await client.CreateRepositoryAsync(
-            "test-owner",
+            owner,
             new CreateRepositoryRequest
             {
                 Name = "test-repository",
@@ -404,30 +415,145 @@ public sealed class GiteaApiClientTests
             CancellationToken.None);
 
         Assert.Equal("test-owner/test-repository", repository.FullName);
-        Assert.Equal("/api/v1/user/repos", handler.Requests[^1].AbsolutePath);
+        Assert.Equal(2, handler.Requests.Count);
+        Assert.Equal("/api/v1/user", handler.Requests[0].AbsolutePath);
+        Assert.Equal("/api/v1/user/repos", handler.Requests[1].AbsolutePath);
         Assert.NotNull(handler.LastBody);
         Assert.Contains("\"name\":\"test-repository\"", handler.LastBody, StringComparison.Ordinal);
         Assert.Contains("\"private\":true", handler.LastBody, StringComparison.Ordinal);
     }
 
     [Fact]
-    public async Task CreateRepository_ForAnotherUser_ThrowsUnsupportedOperation()
+    public async Task CreateRepository_ForAnotherOwner_PostsToOrganizationRepositories()
     {
         var handler = new StubGiteaHandler();
-        handler.Map("/api/v1/orgs/other-user", "{}", HttpStatusCode.NotFound);
-        handler.Map("/api/v1/users/other-user", """{"id": 6, "login": "other-user"}""");
         handler.Map("/api/v1/user", """{"id": 5, "login": "test-owner"}""");
+        handler.Map("/api/v1/orgs/other-org/repos", RepositoryJson);
         await using var client = CreateClient(handler);
 
-        await Assert.ThrowsAsync<VcsUnsupportedOperationException>(
+        await client.CreateRepositoryAsync(
+            "other-org",
+            new CreateRepositoryRequest { Name = "test-repository" },
+            CancellationToken.None);
+
+        Assert.Equal(2, handler.Requests.Count);
+        Assert.Equal("/api/v1/orgs/other-org/repos", handler.Requests[1].AbsolutePath);
+    }
+
+    [Fact]
+    public async Task CreateRepository_ForUnknownOwner_SurfacesGiteaError()
+    {
+        var handler = new StubGiteaHandler();
+        handler.Map("/api/v1/user", """{"id": 5, "login": "test-owner"}""");
+        handler.Map("/api/v1/orgs/other-user/repos", "{}", HttpStatusCode.NotFound);
+        await using var client = CreateClient(handler);
+
+        var exception = await Assert.ThrowsAsync<GiteaApiException>(
             () => client.CreateRepositoryAsync(
                 "other-user",
                 new CreateRepositoryRequest { Name = "test-repository" },
                 CancellationToken.None));
 
-        Assert.DoesNotContain(
-            handler.Requests,
-            request => request.AbsolutePath == "/api/v1/user/repos");
+        Assert.Equal(HttpStatusCode.NotFound, exception.StatusCode);
+    }
+
+    [Theory]
+    [InlineData(".", "test-repository")]
+    [InlineData("..", "test-repository")]
+    [InlineData("test-owner", ".")]
+    [InlineData("test-owner", " .. ")]
+    public async Task GetRepository_WithDotSegment_ThrowsArgumentException(string owner, string name)
+    {
+        var handler = new StubGiteaHandler();
+        await using var client = CreateClient(handler);
+
+        await Assert.ThrowsAsync<ArgumentException>(
+            () => client.GetRepositoryAsync(owner, name, CancellationToken.None));
+
+        Assert.Empty(handler.Requests);
+    }
+
+    [Fact]
+    public async Task GetRepository_EscapesSpacesAndSlashesInOwnerAndName()
+    {
+        var handler = new StubGiteaHandler();
+        handler.Map("/api/v1/repos/my%20owner/my%2Frepo", RepositoryJson);
+        await using var client = CreateClient(handler);
+
+        await client.GetRepositoryAsync("my owner", "my/repo", CancellationToken.None);
+
+        var uri = Assert.Single(handler.Requests);
+        Assert.Equal(
+            "/api/v1/repos/my%20owner/my%2Frepo",
+            uri.AbsoluteUri[uri.AbsoluteUri.IndexOf("/api/v1", StringComparison.Ordinal)..]);
+    }
+
+    [Fact]
+    public async Task GetRepository_WhenSuccessResponseIsNotJson_ThrowsProviderExceptionWithoutBody()
+    {
+        var handler = new StubGiteaHandler();
+        handler.Map(
+            "/api/v1/repos/test-owner/test-repository",
+            "<html><body>secret-proxy-login</body></html>",
+            contentType: "text/html");
+        await using var client = CreateClient(handler);
+
+        var exception = await Assert.ThrowsAsync<VcsProviderException>(
+            () => client.GetRepositoryAsync(
+                "test-owner",
+                "test-repository",
+                CancellationToken.None));
+
+        Assert.Contains("non-JSON", exception.Message, StringComparison.Ordinal);
+        Assert.Contains("text/html", exception.Message, StringComparison.Ordinal);
+        Assert.DoesNotContain("secret-proxy-login", exception.Message, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task GetRepository_WhenErrorBodyIsLarge_TruncatesStoredBody()
+    {
+        var handler = new StubGiteaHandler();
+        handler.Map(
+            "/api/v1/repos/test-owner/test-repository",
+            new string('x', 50_000),
+            HttpStatusCode.InternalServerError);
+        await using var client = CreateClient(handler);
+
+        var exception = await Assert.ThrowsAsync<GiteaApiException>(
+            () => client.GetRepositoryAsync(
+                "test-owner",
+                "test-repository",
+                CancellationToken.None));
+
+        Assert.Equal(4096, exception.ResponseBody.Length);
+    }
+
+    [Theory]
+    [InlineData(HttpStatusCode.TooManyRequests)]
+    [InlineData(HttpStatusCode.Forbidden)]
+    public async Task Provider_WhenResponseHasRetryAfter_ThrowsRateLimitWithDelay(
+        HttpStatusCode statusCode)
+    {
+        var handler = new StubGiteaHandler();
+        handler.Map(
+            "/api/v1/repos/test-owner/test-repository",
+            "{}",
+            statusCode,
+            headers: [("Retry-After", "30")]);
+        var options = new GiteaOptions
+        {
+            BaseUrl = "https://gitea.example.com",
+            Token = "test-token",
+        };
+        await using var provider = new GiteaProvider(
+            new GiteaApiClient(options, handler),
+            options);
+
+        var exception = await Assert.ThrowsAsync<VcsRateLimitException>(
+            () => provider.GetRepositoryAsync(
+                new RepositoryRef { Owner = "test-owner", Name = "test-repository" }));
+
+        Assert.Equal(TimeSpan.FromSeconds(30), exception.RetryAfter);
     }
 
     internal static GiteaApiClient CreateClient(HttpMessageHandler handler)
@@ -455,9 +581,10 @@ public sealed class GiteaApiClientTests
             string path,
             string responseBody,
             HttpStatusCode statusCode = HttpStatusCode.OK,
-            (string Name, string Value)[]? headers = null)
+            (string Name, string Value)[]? headers = null,
+            string contentType = "application/json")
         {
-            _responses[path] = new StubResponse(responseBody, statusCode, headers ?? []);
+            _responses[path] = new StubResponse(responseBody, statusCode, headers ?? [], contentType);
         }
 
         protected override async Task<HttpResponseMessage> SendAsync(
@@ -483,7 +610,7 @@ public sealed class GiteaApiClientTests
 
             var message = new HttpResponseMessage(response.StatusCode)
             {
-                Content = new StringContent(response.Body, Encoding.UTF8, "application/json"),
+                Content = new StringContent(response.Body, Encoding.UTF8, response.ContentType),
             };
 
             foreach (var header in response.Headers)
@@ -497,6 +624,7 @@ public sealed class GiteaApiClientTests
         private sealed record StubResponse(
             string Body,
             HttpStatusCode StatusCode,
-            IReadOnlyList<(string Name, string Value)> Headers);
+            IReadOnlyList<(string Name, string Value)> Headers,
+            string ContentType);
     }
 }

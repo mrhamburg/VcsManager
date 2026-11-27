@@ -98,6 +98,10 @@ The provider derives the organization name from the URL. It sends the PAT with
 fallback calls. VcsManager does not log the token or include it in exception
 messages.
 
+The organization URL must not contain user information, a query string, or a
+fragment. HTTP URLs are accepted for Azure DevOps Server installations, but HTTP
+sends the PAT in cleartext, so use HTTPS unless the network is trusted.
+
 ## Token scopes and permissions
 
 Create a personal access token with the **Code** scope.
@@ -140,14 +144,15 @@ Repository IDs are GUIDs. `VcsRepository.Id` contains the GUID string.
 - Without either, it lists repositories across the organization. This is the
   REST API 7.1 organization-level repository listing and is limited to the one
   organization in `OrganizationUrl`.
-- `NameContains` and `Visibility` are applied to the returned page. Azure DevOps
-  has no repository archive flag, so `IncludeArchived` has no effect, and
-  repositories are reported as `VcsVisibility.Private`.
-- `TotalCount` is `null` because Azure DevOps does not report a total for this
-  listing.
+- `NameContains` and `Visibility` are applied before paging. Azure DevOps has no
+  repository archive flag, so `IncludeArchived` has no effect, and repositories
+  are reported as `VcsVisibility.Private`. Filtering for `Public` or `Internal`
+  therefore returns no repositories.
 - The REST API 7.1 repository listing does not support `$top` or `$skip`. The
-  provider reads the list and cuts the requested page on the client.
-  `HasNextPage` is true when at least one more item exists after the page.
+  provider reads the whole list, filters it, and cuts the requested page on the
+  client. Because it holds the filtered list, `TotalCount` is the exact number of
+  matching repositories, and `HasNextPage` is true when at least one more match
+  exists after the page.
 - The provider fetches exactly one page. The caller controls paging with
   `PaginationOptions.Page` and `PaginationOptions.PageSize`.
 
@@ -155,8 +160,14 @@ Repository IDs are GUIDs. `VcsRepository.Id` contains the GUID string.
 
 `CreateRepositoryAsync` creates an empty repository in the resolved team
 project. Azure DevOps creates the default branch on the first push, so
-`DefaultBranch` is accepted but has no effect. `InitializeWithReadme` is not
-supported and throws `VcsUnsupportedOperationException`.
+`DefaultBranch` is accepted but has no effect. The repository creation options
+of the SDK have no description, so `Description` is also ignored.
+`InitializeWithReadme` is not supported and throws
+`VcsUnsupportedOperationException`. Azure DevOps repositories are not public, so
+`Visibility = Public` or `Internal` also throws
+`VcsUnsupportedOperationException`; the default `Private` is accepted. The names
+`.` and `..` are rejected with `ArgumentException` for projects and repositories
+because URI resolution would treat them as relative path segments.
 
 `SeedRepositoryAsync` writes one initial commit through the REST API 7.1 Pushes
 endpoint. The repository must be empty. The first branch becomes the default
@@ -220,6 +231,12 @@ a vote.
 `MergePullRequestAsync` reads the pull request first and sends its
 `lastMergeSourceCommit` with the completion. This prevents completing a source
 branch the caller did not review. The provider does not retry a failed merge.
+Azure DevOps can complete a pull request asynchronously, so the update response
+may still report `Active`. The provider then re-reads the pull request up to 5
+times, one second apart, until it is completed or abandoned. If it is still
+active after that (for example because the merge failed in the background), the
+provider returns the pull request as read, in `PullRequestState.Open`, and does
+not throw. Check `State` on the result, or read the pull request again later.
 
 - `DeleteSourceBranch` maps to `completionOptions.deleteSourceBranch`.
 - `CommitTitle` and `CommitMessage` map to the merge commit message.
@@ -240,7 +257,8 @@ returned in `PullRequestState.Merged`.
 | Azure DevOps response | VcsManager exception |
 | --- | --- |
 | 401 Unauthorized, or 203 with an HTML sign-in page (invalid or expired PAT) | `VcsAuthenticationException` |
-| 403 Forbidden | `VcsAuthorizationException` |
+| 403 Forbidden, or an SDK access-check failure (`AccessCheckException`, `TF401027`) | `VcsAuthorizationException` |
+| 405 Method Not Allowed | `VcsUnsupportedOperationException` |
 | 404 Not Found | `RepositoryNotFoundException` or `PullRequestNotFoundException` |
 | 400 Bad Request on completion | `VcsConflictException` |
 | 409 Conflict | `VcsConflictException` |

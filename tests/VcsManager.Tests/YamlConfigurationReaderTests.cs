@@ -185,4 +185,21 @@ public class YamlConfigurationReaderTests
         Assert.False(configuration.Settings.ContainsKey("token"));
         Assert.Equal("https://github.example.com", configuration.Settings["base.url"]);
     }
+
+    [Fact]
+    public void Read_SelfReferencingAnchor_Throws()
+    {
+        var yaml = """
+            provider:
+              github: &settings
+                token: abc
+                nested: *settings
+            """;
+
+        var exception = Assert.Throws<InvalidOperationException>(
+            () => YamlConfigurationReader.Read(yaml));
+
+        Assert.Contains("anchors", exception.Message);
+        Assert.DoesNotContain("abc", exception.Message);
+    }
 }

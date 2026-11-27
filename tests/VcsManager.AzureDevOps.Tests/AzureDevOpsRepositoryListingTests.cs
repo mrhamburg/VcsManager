@@ -94,7 +94,7 @@ public sealed class AzureDevOpsRepositoryListingTests
     }
 
     [Fact]
-    public async Task ListRepositories_FiltersByNameOnThePage()
+    public async Task ListRepositories_PassesFiltersToClientAndReturnsItsPageUnchanged()
     {
         var (provider, client) = CreateProvider();
 
@@ -104,35 +104,23 @@ public sealed class AzureDevOpsRepositoryListingTests
                 Arg.Any<PaginationOptions>(),
                 Arg.Any<CancellationToken>())
             .Returns(TestData.RepositoryPage(
-            [
-                TestData.Repository("alpha-service"),
-                TestData.Repository("beta-service"),
-                TestData.Repository("alpha-web"),
-            ]));
+                [TestData.Repository("alpha-service"), TestData.Repository("alpha-web")],
+                hasNextPage: true,
+                totalCount: 7));
 
         var result = await provider.ListRepositoriesAsync(
-            new RepositoryQuery { NameContains = "alpha" });
+            new RepositoryQuery { NameContains = "alpha", Visibility = VcsVisibility.Private },
+            new PaginationOptions { Page = 1, PageSize = 2 });
 
-        Assert.Equal(2, result.Items.Count);
-        Assert.All(result.Items, item => Assert.StartsWith("alpha", item.Name));
-    }
-
-    [Fact]
-    public async Task ListRepositories_WithNonPrivateVisibilityFilter_ReturnsNoRepositories()
-    {
-        var (provider, client) = CreateProvider();
-
-        client.ListRepositoriesAsync(
-                Arg.Any<string?>(),
-                Arg.Any<RepositoryQuery>(),
-                Arg.Any<PaginationOptions>(),
-                Arg.Any<CancellationToken>())
-            .Returns(TestData.RepositoryPage([TestData.Repository()]));
-
-        var result = await provider.ListRepositoriesAsync(
-            new RepositoryQuery { Visibility = VcsVisibility.Public });
-
-        Assert.Empty(result.Items);
+        Assert.Equal(["alpha-service", "alpha-web"], result.Items.Select(item => item.Name));
+        Assert.True(result.HasNextPage);
+        Assert.Equal(7, result.TotalCount);
+        await client.Received(1).ListRepositoriesAsync(
+            Arg.Any<string?>(),
+            Arg.Is<RepositoryQuery>(query =>
+                query.NameContains == "alpha" && query.Visibility == VcsVisibility.Private),
+            Arg.Any<PaginationOptions>(),
+            Arg.Any<CancellationToken>());
     }
 
     [Fact]
@@ -174,17 +162,11 @@ public sealed class AzureDevOpsRepositoryListingTests
                 Arg.Any<RepositoryQuery>(),
                 Arg.Any<PaginationOptions>(),
                 Arg.Any<CancellationToken>())
-            .Returns(TestData.RepositoryPage(
-            [
-                TestData.Repository(name: "alpha"),
-                TestData.Repository(name: "beta"),
-            ]));
+            .Returns(TestData.RepositoryPage([TestData.Repository(name: "alpha")]));
 
-        var result = await provider.ListRepositoriesAsync(
+        await provider.ListRepositoriesAsync(
             new RepositoryQuery { NameContains = " alpha " });
 
-        var repository = Assert.Single(result.Items);
-        Assert.Equal("alpha", repository.Name);
         await client.Received(1).ListRepositoriesAsync(
             Arg.Any<string?>(),
             Arg.Is<RepositoryQuery>(query => query.NameContains == "alpha"),

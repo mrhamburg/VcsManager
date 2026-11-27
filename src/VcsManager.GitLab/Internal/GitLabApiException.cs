@@ -4,6 +4,9 @@ namespace VcsManager.GitLab.Internal;
 
 internal sealed class GitLabApiException : Exception
 {
+    // The mapper only needs substring checks, so keep a bounded prefix of the error body.
+    internal const int MaxResponseBodyLength = 2048;
+
     public GitLabApiException(
         HttpStatusCode statusCode,
         string responseBody,
@@ -11,7 +14,9 @@ internal sealed class GitLabApiException : Exception
         : base($"GitLab API request failed with status {(int)statusCode} ({statusCode}).")
     {
         StatusCode = statusCode;
-        ResponseBody = responseBody;
+        ResponseBody = responseBody.Length > MaxResponseBodyLength
+            ? responseBody[..MaxResponseBodyLength]
+            : responseBody;
         RetryAfter = retryAfter;
     }
 

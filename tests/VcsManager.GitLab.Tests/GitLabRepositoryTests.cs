@@ -518,6 +518,62 @@ public sealed class GitLabRepositoryTests
         };
     }
 
+    [Theory]
+    [InlineData(".", null)]
+    [InlineData("..", null)]
+    [InlineData("test-group", "..")]
+    [InlineData("test-group", ".")]
+    [InlineData("test-group/../other", null)]
+    [InlineData("test-group//sub", null)]
+    [InlineData("test-group/", null)]
+    public async Task ListRepositories_WithInvalidNamespaceSegment_ThrowsArgumentException(
+        string owner,
+        string? project)
+    {
+        var (provider, client) = CreateProvider();
+
+        await Assert.ThrowsAsync<ArgumentException>(
+            () => provider.ListRepositoriesAsync(new RepositoryQuery { Owner = owner, Project = project }));
+
+        await client.DidNotReceiveWithAnyArgs().ListProjectsAsync(
+            default,
+            default!,
+            default!,
+            default);
+    }
+
+    [Fact]
+    public async Task ListRepositories_WithInvalidDefaultNamespace_ThrowsArgumentException()
+    {
+        var (provider, client) = CreateProvider(new GitLabOptions
+        {
+            Token = "test-token",
+            DefaultNamespace = "..",
+        });
+
+        await Assert.ThrowsAsync<ArgumentException>(() => provider.ListRepositoriesAsync());
+
+        await client.DidNotReceiveWithAnyArgs().ListProjectsAsync(
+            default,
+            default!,
+            default!,
+            default);
+    }
+
+    [Fact]
+    public async Task CreateRepository_WithInvalidNamespaceSegment_ThrowsArgumentException()
+    {
+        var (provider, client) = CreateProvider();
+
+        await Assert.ThrowsAsync<ArgumentException>(() => provider.CreateRepositoryAsync(
+            new CreateRepositoryRequest { Owner = "..", Name = "test-project" }));
+
+        await client.DidNotReceiveWithAnyArgs().CreateProjectAsync(
+            default,
+            default!,
+            default);
+    }
+
     [Fact]
     public async Task ListRepositories_PaddedNameContains_IsNormalized()
     {

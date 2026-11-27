@@ -1,0 +1,3 @@
+[*.cs]
+# Library code: do not capture the caller synchronization context.
+dotnet_diagnostic.CA2007.severity = warning

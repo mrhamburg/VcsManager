@@ -307,6 +307,105 @@ public sealed class GiteaRepositoryTests
     }
 
     [Fact]
+    public async Task RepositoryOperation_WhenCallerCancels_PassesCancellationThroughUnmapped()
+    {
+        var (provider, client) = CreateProvider();
+        using var cancellation = new CancellationTokenSource();
+        await cancellation.CancelAsync();
+
+        client.GetRepositoryAsync(
+                Arg.Any<string>(),
+                Arg.Any<string>(),
+                Arg.Any<CancellationToken>())
+            .Returns<Task<GiteaRepository>>(_ => throw new OperationCanceledException(cancellation.Token));
+
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(
+            () => provider.GetRepositoryAsync(
+                new RepositoryRef { Owner = TestData.Owner, Name = TestData.RepositoryName },
+                cancellation.Token));
+    }
+
+    [Fact]
+    public async Task RepositoryOperation_WhenRequestTimesOut_ThrowsTransientProviderException()
+    {
+        var (provider, client) = CreateProvider();
+
+        client.GetRepositoryAsync(
+                Arg.Any<string>(),
+                Arg.Any<string>(),
+                Arg.Any<CancellationToken>())
+            .Returns<Task<GiteaRepository>>(_ => throw new TaskCanceledException(
+                "The request was canceled due to the configured HttpClient.Timeout."));
+
+        var exception = await Assert.ThrowsAsync<VcsProviderException>(
+            () => provider.GetRepositoryAsync(
+                new RepositoryRef { Owner = TestData.Owner, Name = TestData.RepositoryName }));
+
+        Assert.True(exception.IsTransient);
+    }
+
+    [Fact]
+    public async Task RepositoryExists_WhenCallerCancels_PassesCancellationThrough()
+    {
+        var (provider, client) = CreateProvider();
+        using var cancellation = new CancellationTokenSource();
+        await cancellation.CancelAsync();
+
+        client.GetRepositoryAsync(
+                Arg.Any<string>(),
+                Arg.Any<string>(),
+                Arg.Any<CancellationToken>())
+            .Returns<Task<GiteaRepository>>(_ => throw new OperationCanceledException(cancellation.Token));
+
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(
+            () => provider.RepositoryExistsAsync(
+                new RepositoryRef { Owner = TestData.Owner, Name = TestData.RepositoryName },
+                cancellation.Token));
+    }
+
+    [Fact]
+    public async Task RepositoryExists_WhenUnauthorized_ThrowsAuthenticationException()
+    {
+        var (provider, client) = CreateProvider();
+
+        client.GetRepositoryAsync(
+                Arg.Any<string>(),
+                Arg.Any<string>(),
+                Arg.Any<CancellationToken>())
+            .Returns<Task<GiteaRepository>>(_ => throw TestData.ApiException(
+                HttpStatusCode.Unauthorized));
+
+        await Assert.ThrowsAsync<VcsAuthenticationException>(
+            () => provider.RepositoryExistsAsync(
+                new RepositoryRef { Owner = TestData.Owner, Name = TestData.RepositoryName }));
+    }
+
+    [Theory]
+    [InlineData("..", "test-repository")]
+    [InlineData("test-owner", ".")]
+    public async Task GetRepository_WithDotSegment_ThrowsArgumentExceptionBeforeCallingClient(
+        string owner,
+        string name)
+    {
+        var (provider, client) = CreateProvider();
+
+        await Assert.ThrowsAsync<ArgumentException>(
+            () => provider.GetRepositoryAsync(new RepositoryRef { Owner = owner, Name = name }));
+
+        await client.DidNotReceiveWithAnyArgs().GetRepositoryAsync(default!, default!, default);
+    }
+
+    [Fact]
+    public async Task CreateRepository_WithDotName_ThrowsArgumentException()
+    {
+        var (provider, _) = CreateProvider();
+
+        await Assert.ThrowsAsync<ArgumentException>(
+            () => provider.CreateRepositoryAsync(
+                new CreateRepositoryRequest { Owner = TestData.Owner, Name = ".." }));
+    }
+
+    [Fact]
     public async Task DisposeAsync_DisposesClient()
     {
         var (provider, client) = CreateProvider();

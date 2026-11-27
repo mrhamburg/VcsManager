@@ -45,36 +45,21 @@ public sealed partial class GitHubProvider : IVcsProvider
             RequirePathSegment(owner, "The repository owner", nameof(request));
         }
 
-        try
-        {
-            var repository = await _client.CreateRepositoryAsync(owner, request, cancellationToken);
-            return GitHubMapper.ToRepository(repository);
-        }
-        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
-        {
-            throw;
-        }
-        catch (VcsProviderException)
-        {
-            throw;
-        }
-        catch (Exception exception) when (
-            request.Visibility == VcsVisibility.Internal &&
-            GitHubExceptionMapper.IsInternalVisibilityUnsupported(exception))
-        {
-            throw new VcsUnsupportedOperationException(
-                VcsProviderNames.GitHub,
-                "CreateRepository",
-                exception);
-        }
-        catch (Exception exception)
-        {
-            throw GitHubExceptionMapper.MapRepository(
-                exception,
-                "CreateRepository",
-                owner,
-                request.Name);
-        }
+        return await ProviderOperation.ExecuteAsync(
+            async token => GitHubMapper.ToRepository(
+                await _client.CreateRepositoryAsync(owner, request, token).ConfigureAwait(false)),
+            exception => request.Visibility == VcsVisibility.Internal &&
+                GitHubExceptionMapper.IsInternalVisibilityUnsupported(exception)
+                    ? new VcsUnsupportedOperationException(
+                        VcsProviderNames.GitHub,
+                        "CreateRepository",
+                        exception)
+                    : GitHubExceptionMapper.MapRepository(
+                        exception,
+                        "CreateRepository",
+                        owner,
+                        request.Name),
+            cancellationToken).ConfigureAwait(false);
     }
 
     /// <inheritdoc/>
@@ -94,7 +79,7 @@ public sealed partial class GitHubProvider : IVcsProvider
                 "SeedRepository",
                 owner,
                 name),
-            cancellationToken);
+            cancellationToken).ConfigureAwait(false);
     }
 
     /// <inheritdoc/>
@@ -106,13 +91,13 @@ public sealed partial class GitHubProvider : IVcsProvider
 
         return await ProviderOperation.ExecuteAsync(
             async token => GitHubMapper.ToRepository(
-                await _client.GetRepositoryAsync(owner, name, token)),
+                await _client.GetRepositoryAsync(owner, name, token).ConfigureAwait(false)),
             exception => GitHubExceptionMapper.MapRepository(
                 exception,
                 "GetRepository",
                 owner,
                 name),
-            cancellationToken);
+            cancellationToken).ConfigureAwait(false);
     }
 
     /// <inheritdoc/>
@@ -126,11 +111,15 @@ public sealed partial class GitHubProvider : IVcsProvider
         ValidateRepositoryQuery(query);
 
         var owner = NormalizeOwner(query.Owner) ?? NormalizeOwner(_options.DefaultOwner);
+        if (owner is not null)
+        {
+            RequirePathSegment(owner, "The repository owner", nameof(query));
+        }
 
         return await ProviderOperation.ExecuteAsync(
             async token =>
             {
-                var page = await _client.ListRepositoriesAsync(owner, query, pagination, token);
+                var page = await _client.ListRepositoriesAsync(owner, query, pagination, token).ConfigureAwait(false);
                 return new PagedResult<VcsRepository>
                 {
                     Items = page.Items
@@ -144,7 +133,7 @@ public sealed partial class GitHubProvider : IVcsProvider
                 };
             },
             exception => GitHubExceptionMapper.MapOperation(exception, "ListRepositories"),
-            cancellationToken);
+            cancellationToken).ConfigureAwait(false);
     }
 
     /// <inheritdoc/>
@@ -161,7 +150,7 @@ public sealed partial class GitHubProvider : IVcsProvider
                 "DeleteRepository",
                 owner,
                 name),
-            cancellationToken);
+            cancellationToken).ConfigureAwait(false);
     }
 
     /// <inheritdoc/>
@@ -173,35 +162,19 @@ public sealed partial class GitHubProvider : IVcsProvider
 
         try
         {
-            await _client.GetRepositoryAsync(owner, name, cancellationToken);
+            await ProviderOperation.ExecuteAsync(
+                token => _client.GetRepositoryAsync(owner, name, token),
+                exception => GitHubExceptionMapper.MapRepository(
+                    exception,
+                    "RepositoryExists",
+                    owner,
+                    name),
+                cancellationToken).ConfigureAwait(false);
             return true;
         }
         catch (RepositoryNotFoundException)
         {
             return false;
-        }
-        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
-        {
-            throw;
-        }
-        catch (VcsProviderException)
-        {
-            throw;
-        }
-        catch (Exception exception)
-        {
-            var mapped = GitHubExceptionMapper.MapRepository(
-                exception,
-                "RepositoryExists",
-                owner,
-                name);
-
-            if (mapped is RepositoryNotFoundException)
-            {
-                return false;
-            }
-
-            throw mapped;
         }
     }
 
@@ -217,13 +190,13 @@ public sealed partial class GitHubProvider : IVcsProvider
 
         return await ProviderOperation.ExecuteAsync(
             async token => GitHubMapper.ToPullRequest(
-                await _client.CreatePullRequestAsync(owner, name, request, token)),
+                await _client.CreatePullRequestAsync(owner, name, request, token).ConfigureAwait(false)),
             exception => GitHubExceptionMapper.MapRepository(
                 exception,
                 "CreatePullRequest",
                 owner,
                 name),
-            cancellationToken);
+            cancellationToken).ConfigureAwait(false);
     }
 
     /// <inheritdoc/>
@@ -237,13 +210,13 @@ public sealed partial class GitHubProvider : IVcsProvider
 
         return await ProviderOperation.ExecuteAsync(
             async token => GitHubMapper.ToPullRequest(
-                await _client.GetPullRequestAsync(owner, name, number, token)),
+                await _client.GetPullRequestAsync(owner, name, number, token).ConfigureAwait(false)),
             exception => GitHubExceptionMapper.MapPullRequest(
                 exception,
                 "GetPullRequest",
                 RepositoryOf(owner, name),
                 number),
-            cancellationToken);
+            cancellationToken).ConfigureAwait(false);
     }
 
     /// <inheritdoc/>
@@ -265,7 +238,7 @@ public sealed partial class GitHubProvider : IVcsProvider
                     name,
                     query,
                     pagination,
-                    token);
+                    token).ConfigureAwait(false);
 
                 return new PagedResult<PullRequest>
                 {
@@ -284,7 +257,7 @@ public sealed partial class GitHubProvider : IVcsProvider
                 "ListPullRequests",
                 owner,
                 name),
-            cancellationToken);
+            cancellationToken).ConfigureAwait(false);
     }
 
     /// <inheritdoc/>
@@ -299,51 +272,26 @@ public sealed partial class GitHubProvider : IVcsProvider
         request ??= new MergePullRequestRequest();
         RequestValidation.ValidateMergeMethod(request.Method);
 
-        GitHubPullRequest merged;
-        try
-        {
-            merged = await _client.MergePullRequestAsync(owner, name, number, request, cancellationToken);
-        }
-        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
-        {
-            throw;
-        }
-        catch (VcsProviderException)
-        {
-            throw;
-        }
-        catch (Exception exception)
-        {
-            throw GitHubExceptionMapper.MapPullRequest(
+        var merged = await ProviderOperation.ExecuteAsync(
+            token => _client.MergePullRequestAsync(owner, name, number, request, token),
+            exception => GitHubExceptionMapper.MapPullRequest(
                 exception,
                 "MergePullRequest",
                 RepositoryOf(owner, name),
-                number);
-        }
+                number),
+            cancellationToken).ConfigureAwait(false);
 
         if (request.DeleteSourceBranch && !merged.SourceBranchIsFromFork)
         {
-            try
-            {
-                await _client.DeleteBranchAsync(owner, name, merged.SourceBranch, cancellationToken);
-            }
-            catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
-            {
-                throw;
-            }
-            catch (VcsProviderException)
-            {
-                throw;
-            }
-            catch (Exception exception)
-            {
-                throw GitHubExceptionMapper.MapBranch(
+            await ProviderOperation.ExecuteAsync(
+                token => DeleteMergedBranchAsync(owner, name, merged.SourceBranch, token),
+                exception => GitHubExceptionMapper.MapBranch(
                     exception,
                     "DeleteSourceBranch",
                     owner,
                     name,
-                    merged.SourceBranch);
-            }
+                    merged.SourceBranch),
+                cancellationToken).ConfigureAwait(false);
         }
 
         return GitHubMapper.ToPullRequest(merged);
@@ -358,54 +306,24 @@ public sealed partial class GitHubProvider : IVcsProvider
         var (owner, name) = ResolveRepository(repository);
         RequestValidation.ValidatePullRequestNumber(number);
 
-        GitHubPullRequest current;
-        try
-        {
-            current = await _client.GetPullRequestAsync(owner, name, number, cancellationToken);
-        }
-        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
-        {
-            throw;
-        }
-        catch (VcsProviderException)
-        {
-            throw;
-        }
-        catch (Exception exception)
-        {
-            throw GitHubExceptionMapper.MapPullRequest(
+        return await ProviderOperation.ExecuteAsync(
+            async token =>
+            {
+                var current = await _client.GetPullRequestAsync(owner, name, number, token).ConfigureAwait(false);
+                if (current.State is PullRequestState.Closed or PullRequestState.Merged)
+                {
+                    return GitHubMapper.ToPullRequest(current);
+                }
+
+                return GitHubMapper.ToPullRequest(
+                    await _client.ClosePullRequestAsync(owner, name, number, token).ConfigureAwait(false));
+            },
+            exception => GitHubExceptionMapper.MapPullRequest(
                 exception,
                 "ClosePullRequest",
                 RepositoryOf(owner, name),
-                number);
-        }
-
-        if (current.State is PullRequestState.Closed or PullRequestState.Merged)
-        {
-            return GitHubMapper.ToPullRequest(current);
-        }
-
-        try
-        {
-            var closed = await _client.ClosePullRequestAsync(owner, name, number, cancellationToken);
-            return GitHubMapper.ToPullRequest(closed);
-        }
-        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
-        {
-            throw;
-        }
-        catch (VcsProviderException)
-        {
-            throw;
-        }
-        catch (Exception exception)
-        {
-            throw GitHubExceptionMapper.MapPullRequest(
-                exception,
-                "ClosePullRequest",
-                RepositoryOf(owner, name),
-                number);
-        }
+                number),
+            cancellationToken).ConfigureAwait(false);
     }
 
     /// <inheritdoc/>
@@ -419,6 +337,24 @@ public sealed partial class GitHubProvider : IVcsProvider
         ArgumentNullException.ThrowIfNull(options);
         options.Validate();
         return new OctokitGitHubApiClient(options);
+    }
+
+    // GitHub can delete the head branch itself ("automatically delete head branches"),
+    // so a branch that is already gone after a successful merge is not a failure.
+    private async Task DeleteMergedBranchAsync(
+        string owner,
+        string name,
+        string branch,
+        CancellationToken cancellationToken)
+    {
+        try
+        {
+            await _client.DeleteBranchAsync(owner, name, branch, cancellationToken).ConfigureAwait(false);
+        }
+        catch (Exception exception) when (GitHubExceptionMapper.IsMissingReference(exception))
+        {
+            // Already deleted.
+        }
     }
 
     private (string Owner, string Name) ResolveRepository(RepositoryRef repository)

@@ -10,11 +10,11 @@ internal static class ProviderOperation
         await ExecuteAsync<object?>(
             async token =>
             {
-                await operation(token);
+                await operation(token).ConfigureAwait(false);
                 return null;
             },
             mapFailure,
-            cancellationToken);
+            cancellationToken).ConfigureAwait(false);
     }
 
     public static async Task<T> ExecuteAsync<T>(
@@ -24,7 +24,7 @@ internal static class ProviderOperation
     {
         try
         {
-            return await operation(cancellationToken);
+            return await operation(cancellationToken).ConfigureAwait(false);
         }
         catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
         {

@@ -4,19 +4,16 @@ internal static class RepositoryDisplayName
 {
     public static string Format(string? owner, string? project, string name)
     {
-        var parts = new List<string>(3);
-        if (!string.IsNullOrWhiteSpace(owner))
-        {
-            parts.Add(owner);
-        }
+        var hasOwner = !string.IsNullOrWhiteSpace(owner);
+        var hasProject = !string.IsNullOrWhiteSpace(project);
 
-        if (!string.IsNullOrWhiteSpace(project))
+        return (hasOwner, hasProject) switch
         {
-            parts.Add(project);
-        }
-
-        parts.Add(name);
-        return string.Join("/", parts);
+            (true, true) => $"{owner}/{project}/{name}",
+            (true, false) => $"{owner}/{name}",
+            (false, true) => $"{project}/{name}",
+            _ => name,
+        };
     }
 
     public static string Format(RepositoryRef repository)
@@ -32,17 +29,11 @@ internal static class RepositoryDisplayName
             return null;
         }
 
-        var parts = new List<string>(2);
-        if (!string.IsNullOrWhiteSpace(owner))
+        if (string.IsNullOrWhiteSpace(owner))
         {
-            parts.Add(owner);
+            return project;
         }
 
-        if (!string.IsNullOrWhiteSpace(project))
-        {
-            parts.Add(project);
-        }
-
-        return string.Join("/", parts);
+        return string.IsNullOrWhiteSpace(project) ? owner : $"{owner}/{project}";
     }
 }

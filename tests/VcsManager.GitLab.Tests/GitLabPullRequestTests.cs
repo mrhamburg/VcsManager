@@ -87,7 +87,7 @@ public sealed class GitLabPullRequestTests
     }
 
     [Fact]
-    public async Task CreatePullRequest_WithInvalidBranch_ThrowsVcsConflictException()
+    public async Task CreatePullRequest_WithInvalidBranch_ThrowsNonConflictProviderException()
     {
         var (provider, client) = CreateProvider();
 
@@ -100,8 +100,62 @@ public sealed class GitLabPullRequestTests
                 "{\"message\":[\"Source branch does not exist\"]}",
                 retryAfter: null));
 
+        // A 422 validation failure is not a state conflict (ADR 0010).
+        var exception = await Assert.ThrowsAsync<VcsProviderException>(
+            () => provider.CreatePullRequestAsync(Repository(), CreatePullRequestRequest()));
+        Assert.IsNotType<VcsConflictException>(exception);
+    }
+
+    [Fact]
+    public async Task CreatePullRequest_WhenOneAlreadyExists_ThrowsVcsConflictException()
+    {
+        var (provider, client) = CreateProvider();
+
+        client.CreateMergeRequestAsync(
+                "test-group/test-project",
+                Arg.Any<CreatePullRequestRequest>(),
+                Arg.Any<CancellationToken>())
+            .Returns<Task<GitLabMergeRequest>>(_ => throw new GitLabApiException(
+                HttpStatusCode.UnprocessableEntity,
+                "{\"message\":[\"Another open merge request already exists for this source branch\"]}",
+                retryAfter: null));
+
         await Assert.ThrowsAsync<VcsConflictException>(
             () => provider.CreatePullRequestAsync(Repository(), CreatePullRequestRequest()));
+    }
+
+    [Fact]
+    public async Task MergePullRequest_WhenCallerCancels_ThrowsOperationCanceledException()
+    {
+        var (provider, client) = CreateProvider();
+        using var cancellation = new CancellationTokenSource();
+        await cancellation.CancelAsync();
+
+        client.MergeMergeRequestAsync(
+                Arg.Any<string>(),
+                Arg.Any<int>(),
+                Arg.Any<MergePullRequestRequest>(),
+                Arg.Any<CancellationToken>())
+            .Returns<Task<GitLabMergeRequest>>(_ => throw new OperationCanceledException(cancellation.Token));
+
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(
+            () => provider.MergePullRequestAsync(Repository(), 7, cancellationToken: cancellation.Token));
+    }
+
+    [Fact]
+    public async Task ClosePullRequest_WhenRequestTimesOut_ThrowsTransientProviderException()
+    {
+        var (provider, client) = CreateProvider();
+
+        client.GetMergeRequestAsync(
+                Arg.Any<string>(),
+                Arg.Any<int>(),
+                Arg.Any<CancellationToken>())
+            .Returns<Task<GitLabMergeRequest>>(_ => throw new TaskCanceledException("HttpClient.Timeout"));
+
+        var exception = await Assert.ThrowsAsync<VcsProviderException>(
+            () => provider.ClosePullRequestAsync(Repository(), 7));
+        Assert.True(exception.IsTransient);
     }
 
     [Fact]
