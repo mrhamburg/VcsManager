@@ -54,15 +54,35 @@ public sealed class TimeoutLayer : IVcsProviderLayer
                 // WaitAsync also bounds the wait for an inner call that ignores its token.
                 return await task.WaitAsync(timeout, cancellationToken).ConfigureAwait(false);
             }
-            catch (TimeoutException) when (task is { IsCompleted: false })
+            catch (Exception exception) when (
+                IsTimeout(exception, task, timeoutSource.Token, cancellationToken))
             {
+                // The WaitAsync and CancelAfter timers race. Cancel now so the inner call is
+                // always told to stop, because disposing the source drops its timer.
+                timeoutSource.Cancel();
                 throw CreateTimeoutException(operation);
             }
-            catch (OperationCanceledException)
-                when (timeoutSource.IsCancellationRequested && !cancellationToken.IsCancellationRequested)
+        }
+
+        // True when the failure comes from the timeout (either timer) and not from the caller
+        // or from the inner call itself.
+        private static bool IsTimeout(
+            Exception exception,
+            Task? task,
+            CancellationToken timeoutToken,
+            CancellationToken callerToken)
+        {
+            if (callerToken.IsCancellationRequested)
             {
-                throw CreateTimeoutException(operation);
+                return false;
             }
+
+            return exception switch
+            {
+                OperationCanceledException => timeoutToken.IsCancellationRequested,
+                TimeoutException => task is not { IsFaulted: true },
+                _ => false,
+            };
         }
 
         private VcsProviderException CreateTimeoutException(string operation)
